@@ -36,6 +36,8 @@ You can write the mapping by hand (Options → Mapping), or let the picker add e
 
 **Target browser:** click **Pick target** and click the input. The panel reads its label. Choose a source under **Fill with**, and optionally a **Backup** used while that source has no data. Then click **Save**. To combine sources, choose **Combine / custom…** and type a template such as `{patientFirst} {patientLast}`. If the field already has a target, the panel shows its current choice. Then use **Fill now**, or tick **Auto-fill target fields**.
 
+**Every setting from the page:** in any picker (source, target or click), **Save + more settings…** saves what you set, then shows that row's full settings inside the panel, the same as on the Options page. That includes radio and checkbox sources, leaving out notes, **Only when** with groups and every kind of condition, otherwise set or clear, transforms and formats (if… then… else too), "only if its text contains", the delay and the stored value. Changes save as you make them. **Done** closes the panel and captures or fills as **Save** would. **Open in a tab** shows the same settings in a browser tab.
+
 **Options → Sources** lists every source: name, label text, page, **Send empty**, **Only when**, **Stored value** and how many targets use it. You can add a source by typing its label text, without the picker. Renaming a source also updates the targets that use it, and removing one warns you if a target depends on it.
 
 **Values in lists:** a label also works when it starts a line of a list (or a paragraph), with the value after it:
@@ -53,7 +55,7 @@ After the label must come `-`, `:` or `?`, or the value in its own element (`For
 - **Selected radio option**: the label of the selected option, e.g. `No`, found by the group's question (or by one of its options);
 - **Checkbox**: `ticked` or `unticked`.
 
-Example: in the source browser, a source `isPatient` captures the selected option of "Are you the patient?". In the target app, a row's rule says **Source** `isPatient` **equals** `No`. The picker still picks text; radio and checkbox sources are set up in Options.
+Example: in the source browser, a source `isPatient` captures the selected option of "Are you the patient?". In the target app, a row's rule says **Source** `isPatient` **equals** `No`. The picker still picks text; switch the source to a radio or checkbox source with **Save + more settings…** or in Options.
 
 **Changing a stored value by hand:** in **Options → Sources**, type in a source's **Stored value** box (it saves when you leave the box), or click **Clear** to forget it. The popup's **Stored values** list does the same. A value you set stays until the value on the source page changes again; then capturing overwrites it as usual. Clearing one value needs the updated server: restart `Start-Server.bat` once after updating.
 
@@ -114,7 +116,7 @@ Rules are checked again after every click, typing and auto-fill interval, so a f
 - **Several rules per field.** **+ Rule** adds another row for the same field and opens its rule editor. The first row whose rule is true is used, and a row without a rule is the field's default.
 - **Naming a radio group.** Name it by the **question** shown just before it, or, if it has no question, choose **Group with option** and write one of its options (e.g. *Not Patient Related*).
 - **Elements not on the page:** a radio group, checkbox or field that isn't on the page makes its condition false. Sources and text are compared ignoring case.
-- **In the picker,** the **Only when** part sets a radio condition: click **Pick option**, then click an option on the page. Other kinds of condition, and several conditions, are set in Options.
+- **In the picker,** the **Only when** part sets a radio condition: click **Pick option**, then click an option on the page. Other kinds of condition, and several conditions, are set with **Save + more settings…** or in Options.
 - **When things change** (with auto-fill on), every field whose rule changed is filled again, and a field no rule applies to any more is cleared, but only if it still holds what FieldBridge put there. Anything you typed yourself is kept. Rules are checked again after clicks and typing on the page, and at every auto-fill interval (which also catches newly captured values).
 - **Telling which option is selected:** a real checked radio, `aria-checked="true"`, or a class ending in "checked" on the option. The target app's Ext JS uses `x-form-cb-checked`.
 

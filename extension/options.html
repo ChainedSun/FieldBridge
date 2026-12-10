@@ -102,6 +102,19 @@
     .map-table td.stored button { padding: 5px 8px; }
     .map-table .otherwise { margin-top: 4px; display: flex; flex-direction: column; gap: 3px; }
     .map-table .otherwise select, .map-table .otherwise input { width: 100%; min-width: 0; font-size: 12px; }
+    /* one-row mode (options.html?focus=...), shown inside the on-page picker panel */
+    body.focus { padding: 10px 12px 16px; }
+    body.focus > h1, body.focus > .sub, body.focus section > h2, body.focus section > p.help:not(#focusGone),
+    body.focus #addSource, body.focus #addTarget, body.focus #addClick, body.focus .map-table td.actions { display: none; }
+    body.focus section { border: 0; padding: 0; margin: 0; }
+    body.focus .map-table, body.focus .map-table tbody, body.focus .map-table tr, body.focus .map-table td { display: block; width: auto; }
+    body.focus .map-table thead { display: none; }
+    body.focus .map-table tr[hidden] { display: none; }
+    body.focus .map-table td { border-bottom: 0; padding: 5px 0; min-width: 0; }
+    body.focus .map-table td[data-label]::before { content: attr(data-label); display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 3px; }
+    body.focus .map-table td.narrow, body.focus .map-table td.center { text-align: left; }
+    body.focus .map-table td.tx { white-space: normal; }
+    body.focus .tx-btn { max-width: 100%; }
   </style>
 </head>
 <body>

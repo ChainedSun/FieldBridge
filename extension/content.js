@@ -1532,7 +1532,12 @@
                white-space: pre-wrap; word-break: break-word; color: #333; min-height: 28px; }
     .note { color: #a15c00; margin: 6px 0 0; }
     .err { color: #c62828; margin-top: 6px; }
-    .row { display: flex; gap: 6px; margin-top: 12px; align-items: center; }
+    .row { display: flex; gap: 6px; margin-top: 12px; align-items: center; flex-wrap: wrap; }
+    .panel.editing { width: min(760px, calc(100vw - 32px)); height: calc(100vh - 32px); display: flex;
+                     flex-direction: column; overflow: hidden; }
+    .editor { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+    .ed-frame { flex: 1; width: 100%; min-height: 0; margin-top: 8px; border: 1px solid #c5ccd8; border-radius: 6px;
+                background: #fff; color-scheme: normal; }
     .sp { flex: 1; }
     button { font-size: 13px; padding: 6px 10px; border-radius: 6px; border: 1px solid #c5ccd8; background: #f7f8fa;
              color: #1d2433; cursor: pointer; }
@@ -1559,6 +1564,7 @@
     <div class="box"></div>
     <div class="hint"></div>
     <div class="panel" hidden>
+      <div class="form">
       <div class="title"></div>
       <div class="for-click">
         <label>Kind
@@ -1633,7 +1639,19 @@
         <button class="repick">Re-pick</button>
         <span class="sp"></span>
         <button class="cancel">Cancel</button>
+        <button class="more" title="Save, then show every setting of this row (the same as on the Options page)">Save + more settings…</button>
         <button class="save primary">Save</button>
+      </div>
+      </div>
+      <div class="editor" hidden>
+        <div class="title ed-title"></div>
+        <div class="help">Every setting of this row, as on the Options page. Changes save as you make them.</div>
+        <iframe class="ed-frame"></iframe>
+        <div class="row">
+          <button class="ed-tab" title="Open these settings in a browser tab">Open in a tab</button>
+          <span class="sp"></span>
+          <button class="ed-done primary">Done</button>
+        </div>
       </div>
     </div>
     <div class="toasts"></div>
@@ -1715,7 +1733,10 @@
       showHint();
     });
     $('.cancel').addEventListener('click', () => stopPicker());
-    $('.save').addEventListener('click', savePick);
+    $('.save').addEventListener('click', () => savePick());
+    $('.more').addEventListener('click', () => savePick({ more: true }));
+    $('.ed-done').addEventListener('click', closeEditor);
+    $('.ed-tab').addEventListener('click', () => { if (picker.editing) window.open(picker.editing.url, '_blank'); });
   }
 
   function toast(text, isError = false) {
@@ -1918,8 +1939,13 @@
     window.removeEventListener('keydown', onPickKey, true);
     window.removeEventListener('scroll', onPickScroll, true);
     for (const t of BLOCKED) window.removeEventListener(t, onPickBlock, true);
+    picker.editing = null;
     if (ui.root) {
       $('.hint').style.display = 'none';
+      $('.editor').hidden = true;
+      $('.form').hidden = false;
+      $('.panel').classList.remove('editing');
+      $('.ed-frame').src = 'about:blank';
       $('.panel').hidden = true;
       $('.box').classList.remove('picked', 'other');
       placeBox(null);
@@ -2060,7 +2086,7 @@
     for (const n of ui.root.querySelectorAll('.for-rule')) n.hidden = isSource;
     $('.for-selector').hidden = false;
     $('.when-help').textContent = (isClick ? '(optional; empty = always.' : '(optional; empty = the default rule.')
-      + ' Checkboxes, sources, fields, page text and several conditions: Options page)';
+      + ' Checkboxes, sources, fields, page text and several conditions: Save + more settings…)';
 
     $('.name').value = '';
     $('.value').value = '';
@@ -2270,7 +2296,30 @@
     $('.note').textContent = note;
   }
 
-  async function saveClickPick() {
+  // "Save + more settings…": after saving, the panel shows the Options page's own settings for
+  // that one row (options.html?focus=...). The page is no longer picked from meanwhile.
+  function openEditor(table, key, title, after) {
+    for (const [t, fn] of [['mousemove', onPickMove], ['mouseout', onPickLeave], ['click', onPickClick],
+      ['keydown', onPickKey], ['scroll', onPickScroll]]) window.removeEventListener(t, fn, true);
+    for (const t of BLOCKED) window.removeEventListener(t, onPickBlock, true);
+    const url = chrome.runtime.getURL(`options.html?focus=${table}&key=${encodeURIComponent(key)}`);
+    picker.editing = { after, url };
+    placeBox(null);
+    $('.form').hidden = true;
+    $('.editor').hidden = false;
+    $('.panel').classList.add('editing');
+    $('.ed-title').textContent = title;
+    $('.ed-frame').src = url;
+  }
+
+  async function closeEditor() {
+    const after = picker.editing && picker.editing.after;
+    stopPicker();
+    await refreshMapping(true);
+    if (after) after(true);
+  }
+
+  async function saveClickPick(opts = {}) {
     const err = $('.err');
     const row = panelClick();
     const kind = Lib.clickKind(row);
@@ -2283,13 +2332,16 @@
     err.textContent = '';
     const r = await send({ type: 'upsertClick', click: row });
     if (!r.ok) { err.textContent = r.error; return; }
-    stopPicker();
     applyMapping(r.result);
-    toast(`Will click ${Lib.describeClick(row)} when it appears (while auto-fill is on)`);
+    const after = () => toast(`Will click ${Lib.describeClick(row)} when it appears (while auto-fill is on)`);
+    const index = Lib.clickIndex(r.result.clicks, row);
+    if (opts.more && index >= 0) { openEditor('click', String(index), `Clicking ${Lib.describeClick(row)}`, after); return; }
+    stopPicker();
+    after();
   }
 
-  async function savePick() {
-    if (picker.mode === 'click') { saveClickPick(); return; }
+  async function savePick(opts = {}) {
+    if (picker.mode === 'click') { saveClickPick(opts); return; }
     const isSource = picker.mode === 'source';
     const label = tidyLabel($('.label').value);
     const selector = $('.selector').value.trim();
@@ -2330,17 +2382,25 @@
     const r = await send(msg);
     if (!r.ok) { err.textContent = r.error; return; }
 
-    stopPicker();
     applyMapping(r.result);
-    if (isSource) {
-      delete lastSent[msg.name];
-      scheduleCapture();
-      toast(`Capturing "${msg.name}"`);
-    } else {
-      const fr = await runFill({ force: true, fetch: true });
-      const name = targetName(msg.target);
-      toast(fr.filled.includes(name) ? `Filled "${name}"` : `"${name}" will fill once its data is captured`);
+    const after = async (edited) => {
+      if (isSource) {
+        delete lastSent[msg.name];
+        scheduleCapture();
+        toast(edited ? 'Saved: capturing it now' : `Capturing "${msg.name}"`);
+      } else {
+        const fr = await runFill({ force: true, fetch: true });
+        const name = targetName(msg.target);
+        toast(fr.filled.includes(name) ? `Filled "${name}"` : `"${name}" will fill once its data is captured`);
+      }
+    };
+    if (opts.more) {
+      if (isSource) { openEditor('source', msg.name, `Source "${msg.name}"`, after); return; }
+      const index = Lib.targetIndex(r.result.targets, msg.target);
+      if (index >= 0) { openEditor('target', String(index), `Field "${targetName(msg.target)}"`, after); return; }
     }
+    stopPicker();
+    after();
   }
 
   // ---------------------------------------------------------------- messages from popup / background

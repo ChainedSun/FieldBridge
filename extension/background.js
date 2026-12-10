@@ -100,10 +100,7 @@ async function upsertTarget(target) {
   const m = await getMapping(true);
   const url = target.url || '';
   // The same field with the same rule ("when") is the same target; another rule is another target.
-  const rule = Lib.whenKey(target.when);
-  const idx = m.targets.findIndex((t) => t && (t.url || '') === url && Lib.whenKey(t.when) === rule && (target.label
-    ? t.label && Lib.normLabel(t.label) === Lib.normLabel(target.label)
-    : !t.label && t.selector === target.selector));
+  const idx = Lib.targetIndex(m.targets, target);
   const when = Lib.cleanWhen(target.when);
   const entry = { url, ...placeOf(target), value: target.value, ...(when ? { when } : {}) };
   if (idx >= 0) {
@@ -116,24 +113,10 @@ async function upsertTarget(target) {
   return saveMapping(m);
 }
 
-// The same thing to click (same kind, same text, same page) is updated instead of added twice.
-function clickIdentity(c) {
-  const n = Lib.normLabel;
-  switch (Lib.clickKind(c)) {
-    case 'button': return 'b:' + n(c.button);
-    case 'checkbox': return 'c:' + n(c.checkbox);
-    case 'option': return 'o:' + (c.question ? 'q' + n(c.question) : 'g' + n(c.group)) + '=' + n(c.option);
-    case 'text': return 't:' + n(c.text);
-    case 'selector': return 's:' + c.selector;
-    default: return '';
-  }
-}
-
 async function upsertClick(click) {
   const m = await getMapping(true);
   const url = click.url || '';
-  const id = clickIdentity(click);
-  const idx = m.clicks.findIndex((c) => (c.url || '') === url && clickIdentity(c) === id);
+  const idx = Lib.clickIndex(m.clicks, click);
   // Re-picking keeps what the picker doesn't set (such as "delay") unless the pick sets it.
   if (idx >= 0) m.clicks[idx] = { ...m.clicks[idx], ...click, url };
   else m.clicks.push({ ...click, url });

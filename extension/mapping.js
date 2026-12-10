@@ -839,7 +839,36 @@
     return v;
   }
 
+  // The same thing to click (same kind, same text) is one row; used to update instead of adding twice.
+  function clickIdentity(c) {
+    const n = normLabel;
+    switch (clickKind(c)) {
+      case 'button': return 'b:' + n(c.button);
+      case 'checkbox': return 'c:' + n(c.checkbox);
+      case 'option': return 'o:' + (c.question ? 'q' + n(c.question) : 'g' + n(c.group)) + '=' + n(c.option);
+      case 'text': return 't:' + n(c.text);
+      case 'selector': return 's:' + c.selector;
+      default: return '';
+    }
+  }
+
+  // Where a row of targets / clicks is, as the picker saves it: the same field (or thing to click)
+  // on the same page with the same rule is the same row. -1 = not there.
+  function targetIndex(targets, target) {
+    const url = target.url || '';
+    const rule = whenKey(target.when);
+    return (targets || []).findIndex((t) => t && (t.url || '') === url && whenKey(t.when) === rule && (target.label
+      ? t.label && normLabel(t.label) === normLabel(target.label)
+      : !t.label && t.selector === target.selector));
+  }
+  function clickIndex(clicks, click) {
+    const url = click.url || '';
+    const id = clickIdentity(click);
+    return (clicks || []).findIndex((c) => c && (c.url || '') === url && clickIdentity(c) === id);
+  }
+
   root.FieldBridgeLib = {
+    clickIdentity, targetIndex, clickIndex,
     testKind, testHolds, describeTest, usesList, optionFits, LIST_COUNTS, LIST_MATCHES,
     normLabel, normalizeMapping, templateNames, renderTemplate, applyTransforms, formatDate, parseDate,
     parseSimpleValue, buildSimpleValue, cleanWhen, whenKey, describeWhen, fieldKey, clickKind, describeClick, GUIDE,

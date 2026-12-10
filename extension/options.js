@@ -91,6 +91,42 @@ $('mapping').addEventListener('input', () => {
   jsonTimer = setTimeout(renderTables, 400);
 });
 
+// ---------------------------------------------------------------- one-row mode
+// options.html?focus=source&key=<name> | focus=target&key=<index> | focus=click&key=<index>
+// shows only that row's settings, top to bottom. The on-page picker opens it in its panel after
+// saving, so every setting of this page is there too. Rows are tagged with data-key when drawn.
+
+const FOCUS = (() => {
+  const q = new URLSearchParams(location.search);
+  const table = q.get('focus');
+  return ['source', 'target', 'click'].includes(table) ? { table, key: q.get('key') || '' } : null;
+})();
+const FOCUS_TABLE = { source: 'sources', target: 'targets', click: 'clicks' };
+
+function applyFocus(table, tbody) {
+  if (!FOCUS || FOCUS.table !== table) return;
+  const heads = Array.from(tbody.closest('table').querySelectorAll('thead th')).map((th) => th.textContent.trim());
+  let any = false;
+  for (const tr of tbody.children) {
+    const mine = tr.dataset.key === FOCUS.key;
+    tr.hidden = !mine;
+    if (!mine) continue;
+    any = true;
+    // Each cell gets its column name, shown above it (see body.focus in options.html).
+    Array.from(tr.children).forEach((td, i) => { if (td.colSpan === 1 && heads[i]) td.dataset.label = heads[i]; });
+  }
+  const gone = document.getElementById('focusGone');
+  if (gone) gone.hidden = any;
+}
+
+if (FOCUS) {
+  document.body.classList.add('focus');
+  const keep = document.getElementById(FOCUS_TABLE[FOCUS.table]).closest('section');
+  for (const sec of document.querySelectorAll('body > section')) sec.hidden = sec !== keep;
+  keep.prepend(el('p', { id: 'focusGone', class: 'help', hidden: true,
+    textContent: 'This row is not in the mapping any more (it was removed or renamed elsewhere).' }));
+}
+
 // ---------------------------------------------------------------- targets table
 
 const Lib = globalThis.FieldBridgeLib;
@@ -1065,9 +1101,10 @@ function renderTargetsTable() {
   if (txOpen && txOpen.kind === 'target' && !m.targets[txOpen.index]) txOpen = null;
   if (ruleOpen && ruleOpen.table === 'target' && !m.targets[ruleOpen.index]) ruleOpen = null;
   m.targets.forEach((t, i) => {
-    tbody.append(targetRow(t, i, names));
+    const add = (row) => { row.dataset.key = String(i); tbody.append(row); };
+    add(targetRow(t, i, names));
     if (ruleOpen && ruleOpen.table === 'target' && ruleOpen.index === i) {
-      tbody.append(ruleEditorRow({
+      add(ruleEditorRow({
         title: `Only when, for "${t.label || t.selector || 'target'}"`,
         colSpan: 7,
         m,
@@ -1076,8 +1113,9 @@ function renderTargetsTable() {
         onShare: shareRule((mm, w) => { mm.targets[i].when = w; }, 'targetsStatus'),
       }));
     }
-    if (txOpen && txOpen.kind === 'target' && txOpen.index === i) tbody.append(transformEditorRow(t, i));
+    if (txOpen && txOpen.kind === 'target' && txOpen.index === i) add(transformEditorRow(t, i));
   });
+  applyFocus('target', tbody);
 }
 
 // ---------------------------------------------------------------- click when it appears
@@ -1188,9 +1226,10 @@ function renderClicksTable() {
   }
   if (ruleOpen && ruleOpen.table === 'click' && !m.clicks[ruleOpen.index]) ruleOpen = null;
   m.clicks.forEach((c, i) => {
-    tbody.append(clickRow(c, i));
+    const add = (row) => { row.dataset.key = String(i); tbody.append(row); };
+    add(clickRow(c, i));
     if (ruleOpen && ruleOpen.table === 'click' && ruleOpen.index === i) {
-      tbody.append(ruleEditorRow({
+      add(ruleEditorRow({
         title: `Only when, for clicking ${Lib.describeClick(c)}`,
         colSpan: 7,
         m,
@@ -1200,6 +1239,7 @@ function renderClicksTable() {
       }));
     }
   });
+  applyFocus('click', tbody);
 }
 
 $('addClick').addEventListener('click', async () => {
@@ -1424,6 +1464,7 @@ function sourceRow(name, s, m) {
       for (const t of mm.targets) if (t.value !== undefined) t.value = renameInValue(t.value, name, newName);
       renameInRules(mm, (c) => (Lib.condKind(c) === 'source' && c.source === name ? { ...c, source: newName } : c));
       if (ruleOpen && ruleOpen.table === 'source' && ruleOpen.index === name) ruleOpen = null;
+      if (FOCUS && FOCUS.table === 'source' && FOCUS.key === name) FOCUS.key = newName;
     }, users.length ? `Renamed; ${users.length} target(s) updated.` : 'Renamed.', 'sourcesStatus');
   });
 
@@ -1587,9 +1628,10 @@ function renderSourcesTable() {
   if (ruleOpen && ruleOpen.table === 'source' && !m.sources[ruleOpen.index]) ruleOpen = null;
   for (const [name, s0] of entries) {
     const s = s0 && typeof s0 === 'object' ? s0 : {};
-    tbody.append(sourceRow(name, s, m));
+    const add = (row) => { row.dataset.key = name; tbody.append(row); };
+    add(sourceRow(name, s, m));
     if (ruleOpen && ruleOpen.table === 'source' && ruleOpen.index === name) {
-      tbody.append(ruleEditorRow({
+      add(ruleEditorRow({
         title: `Only when, for capturing "${name}"`,
         colSpan: 8,
         m,
@@ -1603,6 +1645,7 @@ function renderSourcesTable() {
       }));
     }
   }
+  applyFocus('source', tbody);
 }
 
 $('addSource').addEventListener('click', async () => {
