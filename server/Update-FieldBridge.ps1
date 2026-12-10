@@ -57,7 +57,8 @@ try {
     New-Item -ItemType Directory -Path $work | Out-Null
     $zip = Join-Path $work 'fieldbridge.zip'
     Invoke-WebRequest "https://codeload.github.com/$repo/zip/$new" -OutFile $zip -UseBasicParsing -Headers @{ 'User-Agent' = 'FieldBridge-Updater' }
-    Expand-Archive $zip -DestinationPath (Join-Path $work 'x')
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $work 'x'))
     $src = Get-ChildItem (Join-Path $work 'x') -Directory | Select-Object -First 1
     if (-not (Test-Path (Join-Path $src.FullName 'extension\manifest.json'))) { throw "the download does not look like FieldBridge." }
 
