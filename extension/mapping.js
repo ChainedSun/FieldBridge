@@ -727,15 +727,19 @@
     }
   }
 
+  // How deep "if" branches and formats may nest, counted together (a format that uses itself
+  // stops here instead of looping forever).
+  const MAX_NESTING = 40;
+
   // Does any step (also inside "if" steps and the formats they use) need the field's list?
   function usesList(list, formats, depth = 0, seen = new Set()) {
-    if (list === undefined || list === null || depth > 6) return false;
+    if (list === undefined || list === null || depth > MAX_NESTING) return false;
     const steps = Array.isArray(list) ? list : [list];
     const testUses = (c) => {
       const k = testKind(c);
       if (k === 'all') return c.all.some(testUses);
       if (k === 'any') return c.any.some(testUses);
-      return k === 'list';
+      return k === 'list' || (c.of !== undefined && usesList(c.of, formats, depth + 1, seen));
     };
     return steps.some((t) => {
       if (!isObject(t)) return false;
@@ -753,7 +757,7 @@
 
   function applyOne(v, t, formats, depth, env) {
     if (isObject(t) && t.if !== undefined) {     // { "if": test, "then": [steps], "else": [steps] }
-      if (depth >= 8) throw new Error('"if" steps nest too deep');
+      if (depth >= MAX_NESTING) throw new Error(`steps nest more than ${MAX_NESTING} levels deep (does a format use itself?)`);
       const branch = testHolds(t.if, v, formats, depth, env) ? t.then : t.else;
       return branch === undefined ? v : applyTransforms(v, branch, formats, depth + 1, env);
     }
@@ -811,7 +815,7 @@
       case 'format': {                           // { "format": "nameFormat" }
         const steps = formats && formats[arg];
         if (!steps) throw new Error(`No format named "${arg}"`);
-        if (depth >= 5) throw new Error(`Formats nest too deep at "${arg}"`);
+        if (depth >= MAX_NESTING) throw new Error(`steps nest more than ${MAX_NESTING} levels deep at the format "${arg}" (does it use itself?)`);
         return applyTransforms(v, steps, formats, depth + 1, env);
       }
       case 'listOption': {                       // { "listOption": "word" }: the one list option that fits
@@ -834,7 +838,7 @@
     if (!Array.isArray(list)) list = [list];
     let v = String(value ?? '');
     for (const t of list) {
-      try { v = applyOne(v, t, formats, depth, env || {}); } catch (e) { console.warn('[FieldBridge] transform skipped:', t, e.message); }
+      try { v = applyOne(v, t, formats, depth, env || {}); } catch (e) { console.warn('[FieldBridge] transform skipped:', JSON.stringify(t), e.message); }
     }
     return v;
   }
