@@ -132,11 +132,17 @@
 
   const withoutBrackets = (s) => normalize(String(s ?? '').replace(/\([^()]*\)/g, ' ').replace(/\[[^\[\]]*\]/g, ' '));
 
-  // What a found source element holds: for a list line, the text after its label; otherwise the
-  // element's own text (or value).
+  // What a found source element holds: for a line found by the source's label, the text after
+  // that label; otherwise the element's own text (or value). Worked out from the source itself,
+  // so a selector source reads its element's whole text even when a label source shares it.
   function sourceText(el, src = {}) {
-    const want = lineLabels.get(el);
-    return want ? lineValue(el, want, !!src.dropNotes) ?? '' : readElement(el, !!src.dropNotes);
+    if (src.label) {
+      for (const one of labelChoices(src.label)) {
+        const v = lineValue(el, normLabel(one), !!src.dropNotes);
+        if (v !== null) return v;
+      }
+    }
+    return readElement(el, !!src.dropNotes);
   }
 
   // Raw value of a source element. null = nothing to send.
@@ -196,6 +202,14 @@
   // Target field by label text: <label> elements first, then aria-label / placeholder / title /
   // aria-labelledby on the fields, then any text right before a field. Only visible fields count.
   function findTargetByLabel(label, occurrence = 1) {
+    const choices = String(label ?? '').split('|').map((x) => x.trim()).filter(Boolean);
+    if (choices.length > 1) {   // several labels: the first one found is used, in the order written
+      for (const one of choices) {
+        const found = findTargetByLabel(one, occurrence);
+        if (found) return found;
+      }
+      return null;
+    }
     const want = normLabel(label);
     if (!want) return null;
     const nth = Math.max(1, parseInt(occurrence, 10) || 1);
@@ -321,6 +335,11 @@
     return out;
   }
 
+  // A list number or bullet typed as text at the start of a line ("1.", "2)", "a)", "iv.", "•", "-"),
+  // as in lists pasted from Word into an email. It is skipped when looking for the label.
+  const LIST_MARKER = /^\s*(?:\(?(?:\d{1,3}|[a-zA-Z]|[ivxlcdmIVXLCDM]{1,6})[.)]|[•·◦▪▫‣⁃●○■□*§–—-]|o(?=\s))\s+/;
+  const markerLength = (text) => { const m = String(text).match(LIST_MARKER); return m ? m[0].length : 0; };
+
   // The line's pieces split into its lines of text (empty lines left out).
   function lineSegments(line) {
     const segs = [[]];
@@ -371,8 +390,11 @@
   function segmentValue(pieces, want, dropNotes) {
     const bounds = [];
     pieces.reduce((at, p) => { bounds.push(at + p.text.length); return at + p.text.length; }, 0);
-    const end = labelEndIn(pieces.map((p) => p.text).join(''), want, bounds);
-    if (end < 0) return null;
+    const text = pieces.map((p) => p.text).join('');
+    const skip = markerLength(text);
+    const found = labelEndIn(text.slice(skip), want, bounds.map((b) => b - skip));
+    if (found < 0) return null;
+    const end = found + skip;
     let pos = 0;
     let value = '';
     for (const p of pieces) {
@@ -420,7 +442,7 @@
     while ((node = walker.nextNode())) {
       // The label can only begin a line of this text (preformatted text holds several lines).
       const begins = node.nodeValue.split('\n').some((part) => {
-        const t = normLabel(part);
+        const t = normLabel(part.slice(markerLength(part)));
         return t && (want.startsWith(t) || t.startsWith(want));
       });
       if (!begins) continue;
@@ -463,7 +485,8 @@
     const k = segs.findIndex((seg) => seg.some((p) => p.node === node && r.startOffset >= p.at && r.startOffset <= p.at + p.text.length));
     if (k < 0) return null;
     const textOf = (seg) => normalize(seg.map((p) => p.text).join(''));
-    const text = textOf(segs[k]);
+    const full = textOf(segs[k]);
+    const text = full.slice(markerLength(full));
     const m = text.match(/^(.{1,60}?)\s*:\s*\S/) || text.match(/^(.{1,60}?)\s+[-–—]+\s*\S/) || text.match(/^(.{1,60}?)-\s+\S/)
       || text.match(/^(.{1,60}?\?)\s*\S/);
     if (m) return m[1];
@@ -967,9 +990,7 @@
       if (!opt) return false;
       nativeSetValue(HTMLSelectElement.prototype, el, opt.value);
     } else if (el.isContentEditable) {
-      el.textContent = value;
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
-      return true;
+      return setEditableText(el, value);
     } else {
       // Plain element (span, div...): just show the text.
       el.textContent = value;
@@ -984,7 +1005,44 @@
   function currentValueOf(el) {
     if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) return String(el.checked);
     if (isFormField(el)) return el.value;
+    if (el.isContentEditable) return editableText(el);
     return el.textContent;
+  }
+
+  // The text of an editable box (an email body, the To line) with its line breaks, as typed.
+  const editableText = (el) => String(el.innerText ?? '').replace(/\r/g, '').replace(/\n+$/, '');
+
+  // Editors such as Outlook's keep their own copy of the text and ignore text set directly, so
+  // the text is put in the way typing or pasting does (select all, then insert), with line
+  // breaks kept. Where the user was typing (focus and cursor) is put back afterwards.
+  function setEditableText(el, value) {
+    const prevFocus = document.activeElement;
+    const sel = window.getSelection();
+    const prevRanges = [];
+    for (let i = 0; sel && i < sel.rangeCount; i++) prevRanges.push(sel.getRangeAt(i).cloneRange());
+    const caret = prevFocus && isFormField(prevFocus) && typeof prevFocus.selectionStart === 'number'
+      ? [prevFocus.selectionStart, prevFocus.selectionEnd, prevFocus.selectionDirection] : null;
+    let ok = false;
+    try {
+      el.focus({ preventScroll: true });
+      const all = document.createRange();
+      all.selectNodeContents(el);
+      sel.removeAllRanges();
+      sel.addRange(all);
+      ok = value === '' ? document.execCommand('delete', false) : document.execCommand('insertText', false, value);
+    } catch { ok = false; }
+    if (!ok || editableText(el) !== value.replace(/\r/g, '').replace(/\n+$/, '')) {
+      // The page refused: fall back to setting the text (shown, though some editors won't keep it).
+      el.textContent = value;
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+    }
+    try {
+      if (prevFocus && prevFocus !== el && typeof prevFocus.focus === 'function') prevFocus.focus({ preventScroll: true });
+      else if (prevFocus !== el) el.blur();
+      if (caret) prevFocus.setSelectionRange(...caret);
+      else if (sel && prevRanges.length) { sel.removeAllRanges(); for (const r of prevRanges) sel.addRange(r); }
+    } catch { /* the old spot is gone */ }
+    return true;
   }
 
   function storedLookup(data) {
@@ -2337,7 +2395,7 @@
     placeBox(picker.shown, found && found !== picker.selected && !sameLine ? 'other' : null);
     $('.box').classList.add('picked');
     const shownEl = found || picker.selected;
-    $('.preview').textContent = shownEl ? ((found ? sourceText(shownEl) : readElement(shownEl)) || '(empty)') : '';
+    $('.preview').textContent = shownEl ? ((found && how === 'label' ? sourceText(shownEl, { label }) : readElement(shownEl)) || '(empty)') : '';
     updateNote();
   }
 

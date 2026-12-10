@@ -50,7 +50,11 @@ After the label must come `-`, `:` or `?`, or the value in its own element (`For
 
 **Emails (Outlook in the browser) and other text blocks:** a value ends at the end of its line of text, so a message body made of lines like `Phone: 555-0100` (separated by line breaks, one paragraph per line, or plain text) works with the label alone: `Phone` gives `555-0100`, not the rest of the email. When the label is alone on its line (`Pharmacy:`) the value is the next line, unless that line is another `Label:` line. Clicking a value with **Pick source** suggests the label from that same line.
 
-**Several labels for one source:** when the wording changes from email to email, list them separated by `|`, e.g. `Phone | Callback number | Call back`. The first one found on the page is used, in the order written.
+**Several labels for one source or target:** when the wording changes from email to email, list them separated by `|`, e.g. `Phone | Callback number | Call back`. The first one found on the page is used, in the order written. Targets take the same, e.g. `Subject | Add a subject`.
+
+**Numbered and bulleted lines:** a number or bullet typed in front of a line (`1.`, `2)`, `a)`, `•`, `-`, as in lists pasted from Word into an email) is skipped, so `1. Phone: 555-0100` works with the label `Phone`. Real numbered lists (`<ol>`) work the same way.
+
+**Filling an email (Outlook in the browser):** the To line, the subject and the message body are found by their names (`To`, `Add a subject`, `Message body`). Editable boxes such as the message body are filled the way typing does, line breaks included, so the editor keeps the text; where you were typing gets its focus and cursor back.
 
 **Leave out notes (italics, brackets):** a tick box per text source. It drops text in italics and in brackets from the value, e.g. `Visit Type: Follow-up (if there is more than one reason…)` gives `Follow-up`, and `Form Name Select GENERAL …` (with *Select* in italics) gives `GENERAL …`.
 

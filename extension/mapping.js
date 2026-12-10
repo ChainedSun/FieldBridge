@@ -51,6 +51,7 @@
     '    "Phone: 555-0100<br>Name: Jane Doe" lines works; a label alone on its line takes the next line.',
     '  Several labels, for wording that changes: "label": "Phone | Callback number | Call back" — the first',
     '    one found on the page is used, in the order written.',
+    '  A number or bullet typed in front of a line ("1.", "a)", "•") is skipped: "1. Phone: 555-0100" works with "Phone".',
     '  "dropNotes": true leaves out notes: text in italics and in brackets ("Follow-up (if …)" -> "Follow-up").',
     '  "allowEmpty": true also sends empty text (normally skipped so a loading screen does not wipe the value).',
     '  Instead of "label", a source can capture a choice (so a rule in the other browser can depend on it):',
