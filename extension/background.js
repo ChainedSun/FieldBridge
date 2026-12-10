@@ -1,0 +1,237 @@
+// FieldBridge background service worker.
+// All traffic to the local server goes through here: extension pages and content scripts send
+// messages, and this worker does the fetch (host permission for localhost, so no CORS issues).
+
+importScripts('mapping.js');
+const Lib = globalThis.FieldBridgeLib;
+
+const DEFAULTS = {
+  serverUrl: 'http://localhost:8765',
+  captureEnabled: true,
+  autoFill: false,
+  pollSeconds: 2,
+};
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const current = await chrome.storage.local.get(null);
+  const missing = {};
+  for (const [key, value] of Object.entries(DEFAULTS)) {
+    if (current[key] === undefined) missing[key] = value;
+  }
+  if (Object.keys(missing).length) await chrome.storage.local.set(missing);
+});
+
+async function getSettings() {
+  return { ...DEFAULTS, ...(await chrome.storage.local.get(Object.keys(DEFAULTS))) };
+}
+
+async function api(method, path, body) {
+  const { serverUrl } = await getSettings();
+  const base = String(serverUrl || DEFAULTS.serverUrl).replace(/\/+$/, '');
+  const init = { method, cache: 'no-store', signal: AbortSignal.timeout(5000) };
+  if (body !== undefined) {
+    init.headers = { 'Content-Type': 'application/json' };
+    init.body = typeof body === 'string' ? body : JSON.stringify(body);
+  }
+
+  let res;
+  try {
+    res = await fetch(base + path, init);
+  } catch (err) {
+    throw new Error(`Server not reachable at ${base}. Is FieldBridgeServer running?`);
+  }
+
+  const text = await res.text();
+  let json = null;
+  if (text) {
+    try { json = JSON.parse(text); } catch { throw new Error(`Server returned invalid JSON for ${path}`); }
+  }
+  if (!res.ok) throw new Error((json && json.error) || `HTTP ${res.status}`);
+  return json;
+}
+
+// ------------------------------------------------------------------ mapping
+
+const normalizeMapping = Lib.normalizeMapping;
+
+let mappingCache = null;
+let mappingAt = 0;
+
+async function getMapping(fresh) {
+  if (!fresh && mappingCache && Date.now() - mappingAt < 3000) return mappingCache;
+  const m = normalizeMapping(await api('GET', '/mapping'));
+  mappingCache = m;
+  mappingAt = Date.now();
+  return m;
+}
+
+async function saveMapping(m) {
+  m = normalizeMapping(m);
+  await api('POST', '/mapping', JSON.stringify(m, null, 2));
+  mappingCache = m;
+  mappingAt = Date.now();
+  broadcastMapping(m);
+  return m;
+}
+
+async function broadcastMapping(m) {
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (tab.id == null) continue;
+    chrome.tabs.sendMessage(tab.id, { type: 'mappingChanged', mapping: m }).catch(() => {});
+  }
+}
+
+// The picker sends either a label or a selector; the other one is dropped so the entry stays
+// unambiguous. Options added by hand (allowEmpty, occurrence, transform) are kept.
+function placeOf(entry) {
+  return entry.label ? { label: entry.label } : { selector: entry.selector };
+}
+
+async function upsertSource(name, source) {
+  const m = await getMapping(true);
+  const old = m.sources[name] || {};
+  const { label, selector, ...extra } = old;
+  m.sources[name] = { url: source.url || '', ...placeOf(source), ...extra, url: source.url || '' };
+  return saveMapping(m);
+}
+
+async function upsertTarget(target) {
+  const m = await getMapping(true);
+  const url = target.url || '';
+  // The same field with the same rule ("when") is the same target; another rule is another target.
+  const rule = Lib.whenKey(target.when);
+  const idx = m.targets.findIndex((t) => t && (t.url || '') === url && Lib.whenKey(t.when) === rule && (target.label
+    ? t.label && Lib.normLabel(t.label) === Lib.normLabel(target.label)
+    : !t.label && t.selector === target.selector));
+  const when = Lib.cleanWhen(target.when);
+  const entry = { url, ...placeOf(target), value: target.value, ...(when ? { when } : {}) };
+  if (idx >= 0) {
+    // value undefined = keep the current one (the picker's "Keep current value").
+    const { label, selector, when: oldWhen, ...extra } = m.targets[idx];
+    m.targets[idx] = { ...entry, ...extra, value: target.value !== undefined ? target.value : extra.value, url };
+  } else {
+    m.targets.push(entry);
+  }
+  return saveMapping(m);
+}
+
+// The same thing to click (same kind, same text, same page) is updated instead of added twice.
+function clickIdentity(c) {
+  const n = Lib.normLabel;
+  switch (Lib.clickKind(c)) {
+    case 'button': return 'b:' + n(c.button);
+    case 'checkbox': return 'c:' + n(c.checkbox);
+    case 'option': return 'o:' + (c.question ? 'q' + n(c.question) : 'g' + n(c.group)) + '=' + n(c.option);
+    case 'text': return 't:' + n(c.text);
+    case 'selector': return 's:' + c.selector;
+    default: return '';
+  }
+}
+
+async function upsertClick(click) {
+  const m = await getMapping(true);
+  const url = click.url || '';
+  const id = clickIdentity(click);
+  const idx = m.clicks.findIndex((c) => (c.url || '') === url && clickIdentity(c) === id);
+  // Re-picking keeps what the picker doesn't set (such as "delay") unless the pick sets it.
+  if (idx >= 0) m.clicks[idx] = { ...m.clicks[idx], ...click, url };
+  else m.clicks.push({ ...click, url });
+  return saveMapping(m);
+}
+
+// ------------------------------------------------------------------ shortcuts
+
+// One shortcut action (Lib.SHORTCUT_ACTIONS) on a tab: from a page shortcut (the content script
+// sends it) or from a Chrome shortcut (chrome://extensions/shortcuts). Says what it did on the page.
+async function runAction(action, tab) {
+  const tabId = tab && tab.id;
+  const say = (text, bad = false) => (tabId == null ? Promise.resolve()
+    : chrome.tabs.sendMessage(tabId, { type: 'toast', text, bad }, { frameId: 0 }).catch(() => {}));
+  switch (action) {
+    case 'toggleAutoFill':
+    case 'toggleCapture': {
+      const key = action === 'toggleAutoFill' ? 'autoFill' : 'captureEnabled';
+      const s = await chrome.storage.local.get([key]);
+      const was = key === 'autoFill' ? !!s.autoFill : s.captureEnabled !== false;
+      await chrome.storage.local.set({ [key]: !was });
+      await say(`${key === 'autoFill' ? 'Auto-fill' : 'Capturing'} is ${was ? 'off' : 'on'} in this browser.`);
+      return !was;
+    }
+    case 'pickSource':
+    case 'pickTarget':
+    case 'pickClick': {
+      if (tabId == null) return false;
+      const mode = { pickSource: 'source', pickTarget: 'target', pickClick: 'click' }[action];
+      try {
+        await chrome.tabs.sendMessage(tabId, { type: 'startPicker', mode });
+        return true;
+      } catch {
+        return false;   // FieldBridge doesn't run on this page (e.g. a chrome:// page)
+      }
+    }
+    case 'fillNow': {
+      if (tabId == null) return false;
+      let frames = [{ frameId: 0 }];
+      try { frames = (await chrome.webNavigation.getAllFrames({ tabId })) || frames; } catch { /* top frame only */ }
+      const replies = await Promise.all(frames.map((f) =>
+        chrome.tabs.sendMessage(tabId, { type: 'fillNow' }, { frameId: f.frameId }).catch(() => null)));
+      const results = replies.filter((r) => r && r.ok && r.result).map((r) => r.result);
+      const filled = new Set(results.flatMap((r) => r.filled || []));
+      const clicked = new Set(results.flatMap((r) => r.clicked || []));
+      const error = results.map((r) => r.error).find(Boolean);
+      if (error) await say(error, true);
+      else if (!filled.size && !clicked.size) await say('Fill now: nothing to fill or click on this page right now.');
+      else await say(`Fill now: filled ${filled.size}${clicked.size ? `, clicked ${clicked.size}` : ''}.`);
+      return true;
+    }
+    case 'openOptions':
+      await chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Chrome shortcuts: their names are the action ids (see "commands" in manifest.json).
+chrome.commands.onCommand.addListener((command, tab) => {
+  if (tab) { runAction(command, tab); return; }
+  chrome.tabs.query({ active: true, currentWindow: true }).then(([t]) => runAction(command, t));
+});
+
+// ------------------------------------------------------------------ messages
+
+const handlers = {
+  health: () => api('GET', '/health'),
+  getSettings: () => getSettings(),
+  getMapping: (msg) => getMapping(!!msg.fresh),
+  saveMapping: (msg) => saveMapping(msg.mapping),
+  upsertSource: (msg) => upsertSource(msg.name, msg.source),
+  upsertTarget: (msg) => upsertTarget(msg.target),
+  upsertClick: (msg) => upsertClick(msg.click),
+  getData: () => api('GET', '/data'),
+  pushData: (msg) => api('POST', '/data', { fields: msg.fields, source: msg.source || '' }),
+  clearData: () => api('DELETE', '/data'),
+  // A page shortcut was pressed in a frame of this tab.
+  shortcut: (msg, sender) => runAction(msg.action, sender && sender.tab),
+  // Options page: open Chrome's own shortcut page (pages can't link to chrome:// themselves).
+  openChromeShortcuts: () => chrome.tabs.create({ url: 'chrome://extensions/shortcuts' }).then(() => true),
+  // A frame relays a picker message to every frame of its own tab.
+  pickerBroadcast: async (msg, sender) => {
+    const tabId = sender && sender.tab && sender.tab.id;
+    if (tabId == null) return false;
+    await chrome.tabs.sendMessage(tabId, { type: 'pickerStop', except: msg.except ?? null }).catch(() => {});
+    return true;
+  },
+};
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  const handler = msg && handlers[msg.type];
+  if (!handler) return false;
+  Promise.resolve()
+    .then(() => handler(msg, sender))
+    .then(
+      (result) => sendResponse({ ok: true, result }),
+      (err) => sendResponse({ ok: false, error: (err && err.message) || String(err) }));
+  return true; // keep the channel open for the async reply
+});

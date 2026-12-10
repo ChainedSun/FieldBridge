@@ -1,0 +1,2430 @@
+// FieldBridge content script (runs in every frame; mapping.js is loaded before it).
+//  - Capture: watches the "sources" in the mapping and sends their raw text to the server
+//    whenever it changes.
+//  - Fill: builds each target's value from its template + transforms and puts it in the field
+//    (on "Fill now", or automatically when auto-fill is on).
+//  - Picker: click an element to add it to the mapping.
+(() => {
+  'use strict';
+  if (window.__fieldBridgeLoaded) return;
+  window.__fieldBridgeLoaded = true;
+
+  const Lib = globalThis.FieldBridgeLib;
+  const { normLabel } = Lib;
+  // shortcuts: action id -> key combo, e.g. { "fillNow": "Ctrl+Shift+F" } (set in Options -> Shortcuts).
+  const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {} };
+
+  let settings = { ...DEFAULTS };
+  let mapping = Lib.normalizeMapping({});
+  let lastSent = Object.create(null);   // source name -> last value sent to the server
+  let lastFilled = new WeakMap();       // element -> last value we put into it
+  const lastRule = new WeakMap();       // element -> which rule filled (or cleared) it last
+  let cachedData = null;                // last data.json fetched for filling
+  let observer = null;
+  let captureTimer = null;
+  let captureBusy = false;
+  let captureAgain = false;
+  let fillTimer = null;
+  let pollTimer = null;
+  let lastHref = location.href;
+  let dead = false;                     // extension was reloaded; this copy is orphaned
+
+  // The script runs in every frame (the app may live in an iframe). Each copy has its own token so
+  // the frames can tell each other apart when coordinating the picker.
+  const FRAME_TOKEN = Math.random().toString(36).slice(2);
+  const IS_TOP = (() => { try { return window.top === window; } catch { return false; } })();
+
+  // ---------------------------------------------------------------- messaging
+
+  function send(msg) {
+    if (dead) return Promise.resolve({ ok: false, error: 'Extension was reloaded. Reload this page.' });
+    return new Promise((resolve) => {
+      try {
+        chrome.runtime.sendMessage(msg, (res) => {
+          const err = chrome.runtime.lastError;
+          if (err) resolve({ ok: false, error: err.message });
+          else resolve(res || { ok: false, error: 'No response' });
+        });
+      } catch (e) {
+        if (String(e).includes('Extension context invalidated')) shutDown();
+        resolve({ ok: false, error: String(e) });
+      }
+    });
+  }
+
+  function shutDown() {
+    dead = true;
+    if (observer) observer.disconnect();
+    clearInterval(pollTimer);
+    clearTimeout(captureTimer);
+    clearTimeout(fillTimer);
+  }
+
+  // ---------------------------------------------------------------- helpers
+
+  const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // URL patterns in the mapping:
+  //   "app.example.com"               host (any path)
+  //   "localhost:3000/orders"         host + path prefix
+  //   "app.example.com/orders/*/edit" * matches anything
+  //   "https://app.example.com/x?y=*" full-URL pattern (anything containing "://")
+  //   "" or "*"                       any page
+  function urlMatches(pattern, href = location.href) {
+    if (pattern == null) return true;
+    pattern = String(pattern).trim();
+    if (pattern === '' || pattern === '*') return true;
+    const glob = pattern.split('*').map(escapeRe).join('.*');
+    try {
+      if (pattern.includes('://')) return new RegExp('^' + glob + '$', 'i').test(href);
+      const u = new URL(href);
+      return new RegExp('^' + glob + '([/?#].*)?$', 'i').test(u.host + u.pathname);
+    } catch {
+      return false;
+    }
+  }
+
+  function safeQuery(selector) {
+    try { return document.querySelector(selector); } catch { return null; }
+  }
+
+  function safeQueryAll(selector) {
+    try { return document.querySelectorAll(selector); } catch { return null; }
+  }
+
+  function safeMatches(el, selector) {
+    try { return el.matches(selector); } catch { return false; }
+  }
+
+  const normalize = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+  // Shown on the page. Besides display:none, Ext JS hides windows by making them invisible or by
+  // moving them about 10,000 px off the page while keeping them in it; both count as hidden.
+  const isVisible = (el) => {
+    if (!el || !(el.offsetWidth || el.offsetHeight || el.getClientRects().length)) return false;
+    if (typeof el.checkVisibility === 'function' && !el.checkVisibility({ visibilityProperty: true })) return false;
+    const r = el.getBoundingClientRect();
+    if (r.bottom + window.scrollY < -1000 || r.right + window.scrollX < -1000) return false;
+    return true;
+  };
+
+  function isFormField(el) {
+    return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
+  }
+
+  const readText = (el) => normalize(el.innerText ?? el.textContent);
+
+  // dropNotes: leave out notes, i.e. text in italics (<i>, <em>) and text in brackets "( … )".
+  function readElement(el, dropNotes = false) {
+    if (isFormField(el)) return normalize(el.value);
+    let text;
+    if (dropNotes) {
+      const copy = el.cloneNode(true);
+      copy.querySelectorAll('i, em').forEach((n) => n.remove());
+      text = withoutBrackets(copy.textContent);
+    } else {
+      text = readText(el);
+    }
+    if (text) return text;
+    const inner = el.querySelector('input:not([type=hidden]),textarea,select');
+    return inner ? normalize(inner.value) : '';
+  }
+
+  const withoutBrackets = (s) => normalize(String(s ?? '').replace(/\([^()]*\)/g, ' ').replace(/\[[^\[\]]*\]/g, ' '));
+
+  // What a found source element holds: for a list line, the text after its label; otherwise the
+  // element's own text (or value).
+  function sourceText(el, src = {}) {
+    const want = lineLabels.get(el);
+    return want ? lineValue(el, want, !!src.dropNotes) ?? '' : readElement(el, !!src.dropNotes);
+  }
+
+  // Raw value of a source element. null = nothing to send.
+  function readSource(el, src) {
+    const v = sourceText(el, src);
+    if (v === '' && !src.allowEmpty) return null;
+    return v;
+  }
+
+  const FILLABLE = 'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image]),textarea,select,[contenteditable=""],[contenteditable="true"]';
+  const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'option', 'select', 'textarea', 'title']);
+
+  // ---------------------------------------------------------------- locating by label
+
+  // Elements whose whole text normalizes to `want` (e.g. "First and<br>Last Name:"). Walks text
+  // nodes, which is cheap, and only checks elements whose text could still be the label.
+  function* textLabelElements(want) {
+    if (!want || !document.body) return;
+    const seen = new Set();
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const t = normLabel(node.nodeValue);
+      if (!t || !want.startsWith(t)) continue;
+      let el = node.parentElement;
+      for (let depth = 0; el && el !== document.body && depth < 4; depth++, el = el.parentElement) {
+        if (seen.has(el)) break;
+        seen.add(el);
+        if (SKIP_TAGS.has(el.localName)) break;
+        const full = normLabel(el.textContent);
+        if (full === want) { yield el; break; }
+        if (!want.startsWith(full)) break;   // grew past the label; a parent can't match either
+      }
+    }
+  }
+
+  // First visible fillable field after `el`, looking in the next few ancestors.
+  function fieldAfter(el) {
+    let box = el.parentElement;
+    for (let i = 0; box && i < 4; i++, box = box.parentElement) {
+      for (const f of box.querySelectorAll(FILLABLE)) {
+        if ((el.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) && isVisible(f)) return f;
+      }
+    }
+    return null;
+  }
+
+  function controlOfLabel(lab) {
+    if (lab.control) return lab.control;
+    if (lab.htmlFor) {
+      const byId = document.getElementById(lab.htmlFor);
+      if (byId) return byId;
+    }
+    return fieldAfter(lab);
+  }
+
+  // Target field by label text: <label> elements first, then aria-label / placeholder / title /
+  // aria-labelledby on the fields, then any text right before a field. Only visible fields count.
+  function findTargetByLabel(label, occurrence = 1) {
+    const want = normLabel(label);
+    if (!want) return null;
+    const nth = Math.max(1, parseInt(occurrence, 10) || 1);
+    const used = new Set();
+    let count = 0;
+    const take = (el) => {
+      if (!el || used.has(el) || !isVisible(el)) return false;
+      used.add(el);
+      return ++count >= nth;
+    };
+
+    for (const lab of document.querySelectorAll('label')) {
+      if (normLabel(lab.textContent) !== want) continue;
+      const ctl = controlOfLabel(lab);
+      if (take(ctl)) return ctl;
+    }
+    for (const el of document.querySelectorAll(FILLABLE)) {
+      const names = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('title')];
+      const ids = el.getAttribute('aria-labelledby');
+      if (ids) names.push(ids.split(/\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' '));
+      if (names.some((n) => n && normLabel(n) === want) && take(el)) return el;
+    }
+    for (const el of textLabelElements(want)) {
+      if (el.localName === 'label') continue;   // already handled above
+      const f = fieldAfter(el);
+      if (take(f)) return f;
+    }
+    return null;
+  }
+
+  // The value that belongs to a label element: its control, or the next element with content
+  // (looking at following siblings, then the parents' following siblings).
+  function valueAfterLabel(lab) {
+    if (lab.localName === 'label' && lab.control) return lab.control;
+    let el = lab;
+    for (let i = 0; el && el !== document.body && i < 4; i++, el = el.parentElement) {
+      for (let sib = el.nextElementSibling; sib; sib = sib.nextElementSibling) {
+        if (!isVisible(sib)) continue;
+        if (isFormField(sib)) return sib;
+        if (readElement(sib)) return sib;
+      }
+    }
+    return null;
+  }
+
+  // A label element on its own (a cell, a <label>, a <span>) comes first; failing that, a label at
+  // the start of a line of a list or text block: "Callback Number- 555-0100".
+  function findSourceByLabel(label, occurrence = 1) {
+    const want = normLabel(label);
+    if (!want) return null;
+    const nth = Math.max(1, parseInt(occurrence, 10) || 1);
+    let count = 0;
+    for (const el of textLabelElements(want)) {
+      if (!isVisible(el)) continue;
+      const v = valueAfterLabel(el);
+      if (v && ++count >= nth) return v;
+    }
+    count = 0;
+    for (const line of linesStartingWith(want)) {
+      if (++count >= nth) { lineLabels.set(line, want); return line; }
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------- labels inside list lines
+
+  // A line holds its label and its value together, e.g. <li>Callback Number- <b>555-0100</b></li>
+  // or <li>Upcoming appointment?<ul><li><b>No</b></li></ul></li>. A line found this way remembers
+  // its label here, so reading it gives the text after the label, not the whole line.
+  const LINE = 'li, p, dd, dt, td, th, div';
+  const NESTED_LIST = 'ul, ol, table';
+  const lineLabels = new WeakMap();   // line element -> the label (normalized) it was found by
+
+  // The text of a line in order, without its nested lists: [{ text, note }], note = inside <i>/<em>.
+  function linePieces(line) {
+    const out = [];
+    const walk = (node, note) => {
+      for (const ch of node.childNodes) {
+        if (ch.nodeType === Node.TEXT_NODE) { out.push({ text: ch.nodeValue, note }); continue; }
+        if (ch.nodeType !== Node.ELEMENT_NODE) continue;
+        const tag = ch.localName;
+        if (SKIP_TAGS.has(tag) || ch.matches(NESTED_LIST)) continue;
+        if (tag === 'br') { out.push({ text: ' ', note }); continue; }
+        walk(ch, note || tag === 'i' || tag === 'em');
+      }
+    };
+    walk(line, false);
+    return out;
+  }
+
+  // Where the label ends in a text that starts with it (ignoring case, spaces and punctuation, like
+  // every label), or -1. After the label must come a separator ("-", ":", "?"…), the end, or the
+  // end of that piece of text (the value is in the next element, as in "Form Name <b>…</b>"):
+  // so "Patient" does not match the line "Patient Name- …". bounds = where each piece ends.
+  function labelEndIn(text, want, bounds = []) {
+    let got = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = normLabel(text[i]);
+      if (!c) continue;
+      got += c;
+      if (!want.startsWith(got)) return -1;
+      if (got !== want) continue;
+      const end = i + 1;
+      const rest = text.slice(end);
+      if (rest.trim() === '' || /^\s*[-–—:?=>|]/.test(rest)) return end;
+      const pieceEnd = bounds.find((b) => b >= end);
+      return pieceEnd !== undefined && text.slice(end, pieceEnd).trim() === '' ? end : -1;
+    }
+    return -1;
+  }
+
+  // The value of a line: the text after its label (without nested lists); if that is empty, the
+  // first line of its nested list. null when the line does not start with the label.
+  function lineValue(line, want, dropNotes) {
+    const pieces = linePieces(line);
+    const bounds = [];
+    pieces.reduce((at, p) => { bounds.push(at + p.text.length); return at + p.text.length; }, 0);
+    const end = labelEndIn(pieces.map((p) => p.text).join(''), want, bounds);
+    if (end < 0) return null;
+    let pos = 0;
+    let value = '';
+    for (const p of pieces) {
+      const start = pos;
+      pos += p.text.length;
+      if (pos <= end || (dropNotes && p.note)) continue;
+      value += p.text.slice(Math.max(0, end - start));
+    }
+    value = cleanLineValue(value, dropNotes);
+    if (value) return value;
+    const inner = [...line.querySelectorAll(NESTED_LIST)].find((l) => l.closest(LINE) === line || l.parentElement === line);
+    const first = inner && inner.querySelector('li, td');
+    if (!first) return '';
+    return cleanLineValue(linePieces(first).filter((p) => !(dropNotes && p.note)).map((p) => p.text).join(''), dropNotes);
+  }
+
+  // Drops the separator after the label ("- ", ": ", "? ") and extra spaces; notes in brackets too.
+  function cleanLineValue(s, dropNotes) {
+    let v = dropNotes ? withoutBrackets(s) : normalize(s);
+    return v.replace(/^[\s\-–—:?.=>]+/, '').trim();
+  }
+
+  // Visible lines that start with the label, in page order (the innermost line for each).
+  function linesStartingWith(want) {
+    const out = [];
+    if (!want || !document.body) return out;
+    const seen = new Set();
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      const t = normLabel(node.nodeValue);
+      if (!t || !(want.startsWith(t) || t.startsWith(want))) continue;   // the label can't begin here
+      const parent = node.parentElement;
+      if (!parent || SKIP_TAGS.has(parent.localName)) continue;
+      const line = parent.closest(LINE);
+      if (!line || seen.has(line)) continue;
+      seen.add(line);
+      if (isVisible(line) && lineValue(line, want, false) !== null) out.push(line);
+    }
+    return out;
+  }
+
+  // Label wins; the selector is only used when there is no label.
+  function locateSource(src) {
+    if (src.label) return findSourceByLabel(src.label, src.occurrence);
+    return src.selector ? safeQuery(src.selector) : null;
+  }
+
+  function locateTarget(t) {
+    if (t.label) return findTargetByLabel(t.label, t.occurrence);
+    return t.selector ? safeQuery(t.selector) : null;
+  }
+
+  const targetName = (t) => t.label || t.selector || '(unnamed target)';
+
+  // Picker helpers: guess the label of an element the user clicked.
+  function labelBefore(el) {
+    const inLine = labelInLine(el);
+    if (inLine) return inLine;
+    let cur = el;
+    for (let i = 0; cur && cur !== document.body && i < 4; i++, cur = cur.parentElement) {
+      for (let sib = cur.previousElementSibling; sib; sib = sib.previousElementSibling) {
+        if (!isVisible(sib)) continue;
+        const t = readText(sib);
+        if (t) return t.length <= 60 ? t : null;   // long text is content, not a label
+      }
+    }
+    return null;
+  }
+
+  // In a list line, the text before the clicked value: "Callback Number-" for the bold number in
+  // <li>Callback Number- <b>…</b></li>. For a value in a nested list (the first line under a
+  // question), the question in the line above. Short text only (a label, not a sentence).
+  function labelInLine(el) {
+    let target = el;
+    for (let up = 0; up < 2; up++) {
+      const line = target.parentElement && target.parentElement.closest(LINE);
+      if (!line || line === document.body) return null;
+      const range = document.createRange();
+      range.setStart(line, 0);
+      range.setEndBefore(target);
+      const frag = range.cloneContents();
+      frag.querySelectorAll(NESTED_LIST).forEach((n) => n.remove());
+      const before = normalize(frag.textContent);
+      if (before) return before.length <= 80 ? before.replace(/[\s\-–—:=>]+$/, '') : null;
+      // Nothing before it in its line: a value on the first line of a nested list belongs to the
+      // line around that list.
+      const list = line.parentElement && line.parentElement.closest(NESTED_LIST);
+      if (!list || list.querySelector('li, td') !== line) return null;
+      target = list;
+    }
+    return null;
+  }
+
+  function labelOfField(el) {
+    if (el.labels && el.labels.length) return readText(el.labels[0]);
+    const aria = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title');
+    if (aria) return normalize(aria);
+    return labelBefore(el);
+  }
+
+  const tidyLabel = (s) => normalize(s).replace(/\s*[:：]\s*$/, '');
+
+  // ---------------------------------------------------------------- radio groups (rules)
+
+  // Radio options: real radios, ARIA radios, and Ext JS radios (an <input type="button"> drawn
+  // as a radio, whose selection is a class on its wrapper).
+  const RADIO = 'input[type=radio], [role=radio], input.x-form-radio';
+  const GROUP_BOX = '[role=radiogroup], .x-form-radio-group, .x-form-checkboxgroup, fieldset';
+
+  function groupOf(opt) {
+    if (opt instanceof HTMLInputElement && opt.type === 'radio' && opt.name) {
+      const scope = opt.form || document;
+      return Array.from(scope.querySelectorAll('input[type=radio]')).filter((r) => r.name === opt.name);
+    }
+    const box = opt.closest(GROUP_BOX);
+    return box ? Array.from(box.querySelectorAll(RADIO)) : [opt];
+  }
+
+  function optionLabel(opt) {
+    if (opt.labels && opt.labels.length) {
+      const t = Array.from(opt.labels).map(readText).find(Boolean);
+      if (t) return t;
+    }
+    if (opt.id) {
+      const lab = document.querySelector(`label[for="${CSS.escape(opt.id)}"]`);
+      if (lab && readText(lab)) return readText(lab);
+    }
+    const aria = opt.getAttribute('aria-label');
+    if (aria) return normalize(aria);
+    if (!(opt instanceof HTMLInputElement)) return readText(opt);
+    const next = opt.nextElementSibling;
+    return next ? readText(next) : '';
+  }
+
+  // Selected = a real checked radio, aria-checked, or a "…checked" class on the option or on its
+  // wrapper (up to the group box). Ext JS puts x-form-cb-checked on the option's table.
+  const CHECKED_CLASS = /(^|\s)(?![\w-]*unchecked)[\w-]*(checked|selected)(\s|$)/i;
+  function isSelected(opt) {
+    if (opt instanceof HTMLInputElement && (opt.type === 'radio' || opt.type === 'checkbox')) return opt.checked;
+    if (opt.getAttribute('aria-checked') === 'true') return true;
+    const stop = opt.closest(GROUP_BOX);
+    let depth = 0;
+    for (let el = opt; el && el !== stop && el !== document.body && depth < 6; el = el.parentElement, depth++) {
+      if (CHECKED_CLASS.test(el.getAttribute('class') || '')) return true;
+    }
+    return false;
+  }
+
+  // The group a rule talks about: the first radio group after the question text, or the group
+  // that has an option with the given label.
+  function findGroup(c) {
+    if (c.question) {
+      for (const q of textLabelElements(normLabel(c.question))) {
+        if (!isVisible(q)) continue;
+        for (const opt of document.querySelectorAll(RADIO)) {
+          if ((q.compareDocumentPosition(opt) & Node.DOCUMENT_POSITION_FOLLOWING) && isVisible(opt)) return groupOf(opt);
+        }
+      }
+      return null;
+    }
+    if (c.group) {
+      const want = normLabel(c.group);
+      for (const opt of document.querySelectorAll(RADIO)) {
+        if (isVisible(opt) && normLabel(optionLabel(opt)) === want) return groupOf(opt);
+      }
+    }
+    return null;
+  }
+
+  const optionIn = (group, label) => group.find((o) => normLabel(optionLabel(o)) === normLabel(label)) || null;
+  const selectedIn = (group) => group.find(isSelected) || null;
+
+  // true / false for a "when" rule; no rule = true. ctx: { lookup (captured values), cache, text }.
+  // Groups nest ("all" / "any" / "none"), and shared rules come from mapping.rules.
+  function ruleHolds(when, ctx = {}) {
+    return Lib.whenHolds(when, (c) => condHolds(c, ctx), mapping.rules);
+  }
+
+  // The same, with ✓ / ✗ for every part (for the popup). null = no rule.
+  function ruleExplained(when, ctx = {}) {
+    return Lib.explainWhen(when, (c) => condHolds(c, ctx), mapping.rules);
+  }
+
+  // Has text / is empty / equals / contains, for a source or field value (ignoring case).
+  function testValue(raw, c) {
+    const v = raw === undefined || raw === null ? '' : String(raw).trim();
+    if (c.equals !== undefined) {
+      const is = v.toLowerCase() === String(c.equals).trim().toLowerCase();
+      return c.not ? !is : is;
+    }
+    if (c.contains !== undefined) {
+      const is = v.toLowerCase().includes(String(c.contains).trim().toLowerCase());
+      return c.not ? !is : is;
+    }
+    if (Array.isArray(c.oneOf)) {
+      const is = c.oneOf.some((o) => Lib.sameText(o, v));
+      return c.not ? !is : is;
+    }
+    if (c.matches !== undefined) {
+      let is = false;
+      try { is = new RegExp(String(c.matches), 'i').test(v); } catch { /* a broken regex never matches */ }
+      return c.not ? !is : is;
+    }
+    return c.has === 'nothing' ? v === '' : v !== '';
+  }
+
+  // The first visible checkbox with this label.
+  function findCheckbox(label) {
+    const want = normLabel(label);
+    return want ? Array.from(document.querySelectorAll(CHECKBOXES)).find((el) => normLabel(optionLabel(el)) === want && isVisible(el)) || null : null;
+  }
+
+  // One condition. A radio group, checkbox or field that isn't on the page makes it false.
+  function condHolds(c, ctx) {
+    if (!ctx.cache) ctx.cache = new Map();
+    const key = JSON.stringify(c);
+    if (ctx.cache.has(key)) return ctx.cache.get(key);
+    let holds = false;
+    switch (Lib.condKind(c)) {
+      case 'radio': {
+        const group = findGroup(c);
+        if (group) {
+          const sel = selectedIn(group);
+          const is = !!sel && normLabel(optionLabel(sel)) === normLabel(c.selected);
+          holds = c.not ? !is : is;
+        }
+        break;
+      }
+      case 'checkbox': {
+        const box = findCheckbox(c.checkbox);
+        holds = !!box && isSelected(box) === (c.ticked !== false);
+        break;
+      }
+      case 'source':
+        holds = testValue(ctx.lookup ? ctx.lookup(c.source) : undefined, c);
+        break;
+      case 'field': {
+        const el = findTargetByLabel(c.field);
+        if (!el) break;
+        if (c.inList) {
+          const is = fieldInList(el, c, ctx);
+          holds = is === null ? false : c.not ? !is : is;   // list not read yet: false either way
+        } else {
+          holds = testValue(fieldText(el), c);
+        }
+        break;
+      }
+      case 'pageText': {
+        if (ctx.text === undefined) ctx.text = String((document.body && document.body.innerText) || '').toLowerCase();
+        const is = ctx.text.includes(String(c.pageText).toLowerCase());
+        holds = c.not ? !is : is;
+        break;
+      }
+      case 'pageUrl': {
+        const is = location.href.toLowerCase().includes(String(c.pageUrl).toLowerCase());
+        holds = c.not ? !is : is;
+        break;
+      }
+      case 'element': {
+        const all = safeQueryAll(c.element);
+        const is = !!all && Array.from(all).some(isVisible);
+        holds = c.not ? !is : is;
+        break;
+      }
+      default: break;
+    }
+    ctx.cache.set(key, holds);
+    return holds;
+  }
+
+  // The text a field shows: a <select>'s chosen option, otherwise its value.
+  function fieldText(el) {
+    if (el instanceof HTMLSelectElement) return el.selectedOptions[0] ? normalize(el.selectedOptions[0].textContent) : '';
+    return currentValueOf(el);
+  }
+
+  // Is the field's text exactly one of its own dropdown options (picked, not just typed)?
+  // true / false, or null while the list isn't read yet. Reading it opens the dropdown once, like
+  // the "use the field's list option" step, but never while you are in that field, and never for
+  // the popup's report (ctx.noOpen). When the read finishes, the rules are checked again.
+  function fieldInList(el, c, ctx) {
+    const text = fieldText(el);
+    if (String(text).trim() === '') return false;   // empty is never an option: no need to open the list
+    let options = knownListOptions(el);
+    if (!options && el instanceof HTMLSelectElement) options = [...el.options].map((o) => normalize(o.textContent)).filter(Boolean);
+    if (!options) {
+      if (!ctx.noOpen && document.activeElement !== el) {
+        const entry = listCache.get(el);
+        if (!(entry && entry.pending)) {
+          listOptionsFor(el, { label: c.field }, true).then((read) => {
+            if (read) { if (settings.autoFill) scheduleFill(); scheduleCapture(); }
+          });
+        }
+      }
+      return null;
+    }
+    return options.some((o) => Lib.sameText(o, text));
+  }
+
+  // Text shown just before a group: the question, for the picker's suggestion.
+  function questionBefore(group) {
+    const first = group[0];
+    if (!first) return '';
+    const box = first.closest(GROUP_BOX);
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let found = '';
+    let node;
+    while ((node = walker.nextNode())) {
+      if (!(first.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING)) break;
+      const parent = node.parentElement;
+      if (!parent || SKIP_TAGS.has(parent.localName) || (box && box.contains(node)) || !node.nodeValue.trim()) continue;
+      if (!isVisible(parent)) continue;
+      found = parent;   // keep the last visible text before the group
+    }
+    return found ? tidyLabel(readText(found)).replace(/^["'“”]+|["'“”?]+$/g, '').trim() + (readText(found).includes('?') ? '?' : '') : '';
+  }
+
+  // Click like a person: Ext JS listens to mouse-down as well as click.
+  function realClick(el) {
+    const r = el.getBoundingClientRect();
+    const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2, button: 0 };
+    el.dispatchEvent(new PointerEvent('pointerdown', o));
+    el.dispatchEvent(new MouseEvent('mousedown', o));
+    el.dispatchEvent(new PointerEvent('pointerup', o));
+    el.dispatchEvent(new MouseEvent('mouseup', o));
+    el.dispatchEvent(new MouseEvent('click', o));
+  }
+
+  // ---------------------------------------------------------------- mapping / activity
+
+  function pageSources() {
+    return Object.entries(mapping.sources)
+      .filter(([, s]) => s && Lib.sourcePlace(s) && urlMatches(s.url))
+      .map(([name, src]) => ({ name, src }));
+  }
+
+  function pageTargets() {
+    return mapping.targets.filter((t) => t && (t.label || t.selector) && urlMatches(t.url));
+  }
+
+  function pageClicks() {
+    return pageClickEntries().map((e) => e.c);
+  }
+
+  // Click rows for this page with their place in the list (the popup matches them up by it).
+  function pageClickEntries() {
+    return mapping.clicks.map((c, i) => ({ c, i })).filter(({ c }) => Lib.clickKind(c) && urlMatches(c.url));
+  }
+
+  // Targets on this page grouped per field, with the rule that applies right now:
+  // the first target whose "when" holds; a target without "when" is the default.
+  function fieldsOnPage(lookup) {
+    const cache = { lookup };
+    const byField = new Map();
+    for (const t of pageTargets()) {
+      const key = Lib.fieldKey(t);
+      if (!byField.has(key)) byField.set(key, { key, name: targetName(t), rules: [] });
+      byField.get(key).rules.push(t);
+    }
+    for (const f of byField.values()) {
+      f.active = f.rules.find((t) => Lib.cleanWhen(t.when) && ruleHolds(t.when, cache))
+        || f.rules.find((t) => !Lib.cleanWhen(t.when))
+        || null;
+    }
+    return Array.from(byField.values());
+  }
+
+  function applyMapping(m) {
+    mapping = Lib.normalizeMapping(m);
+    updateActivity();
+  }
+
+  async function refreshMapping(fresh = false) {
+    const r = await send({ type: 'getMapping', fresh });
+    if (r.ok) applyMapping(r.result);
+    return r;
+  }
+
+  // Start/stop the observer and poll timer depending on what this page needs.
+  function updateActivity() {
+    if (dead) return;
+    const hasSources = settings.captureEnabled && pageSources().length > 0;
+    const autoFill = settings.autoFill && (pageTargets().length > 0 || pageClicks().length > 0);
+
+    const needObserver = hasSources || autoFill;
+    if (needObserver && !observer) {
+      observer = new MutationObserver(onMutations);
+      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    } else if (!needObserver && observer) {
+      observer.disconnect();
+      observer = null;
+    }
+
+    if (autoFill && !pollTimer) {
+      const ms = Math.max(1, Number(settings.pollSeconds) || DEFAULTS.pollSeconds) * 1000;
+      pollTimer = setInterval(() => runFill({ force: false, fetch: true }), ms);
+      runFill({ force: false, fetch: true });
+    } else if (!autoFill && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+
+    if (hasSources) scheduleCapture();
+  }
+
+  function onMutations() {
+    scheduleCapture();
+    if (settings.autoFill) scheduleFill();
+  }
+
+  // Inputs used as sources change without DOM mutations.
+  document.addEventListener('input', () => scheduleCapture(), true);
+  document.addEventListener('change', () => scheduleCapture(), true);
+
+  // Choosing a radio option only changes a class, so look again after clicks and key presses
+  // (this is what refills fields when you switch the option).
+  const onUserChoice = () => {
+    if (picker.active) return;
+    // A source's rule, or a radio / checkbox source, may have changed (that only changes a class).
+    if (pageSources().some(({ src }) => Lib.cleanWhen(src.when) || Lib.sourceKind(src) !== 'text')) setTimeout(scheduleCapture, 120);
+    if (!settings.autoFill) return;
+    if (!mapping.targets.some((t) => Lib.cleanWhen(t.when)) && !mapping.clicks.some((c) => Lib.cleanWhen(c.when))) return;
+    setTimeout(scheduleFill, 120);
+  };
+  document.addEventListener('click', onUserChoice, true);
+  document.addEventListener('input', onUserChoice, true);   // rules can depend on what is typed in a field
+  // Chrome's autofill sends key events without a key name, so e.key can be undefined.
+  document.addEventListener('keyup', (e) => {
+    const key = typeof e.key === 'string' ? e.key : '';
+    if (key === ' ' || key === 'Enter' || key.startsWith('Arrow')) onUserChoice();
+  }, true);
+
+  // ---------------------------------------------------------------- capture
+
+  function scheduleCapture() {
+    if (dead || !settings.captureEnabled || captureTimer) return;
+    captureTimer = setTimeout(() => { captureTimer = null; runCapture(); }, 300);
+  }
+
+  async function runCapture() {
+    if (!settings.captureEnabled) return;
+    if (captureBusy) { captureAgain = true; return; }
+
+    const changed = {};
+    let any = false;
+    const now = readSourcesNow();
+    const ctx = sourceRuleContext(now);
+    for (const { name, src } of pageSources()) {
+      const v = now[name];
+      if (v === undefined) continue;                                          // not on screen yet: keep the last stored value
+      let send = v;
+      if (Lib.cleanWhen(src.when) && !ruleHolds(src.when, ctx)) {
+        send = Lib.sourceOtherwise(src);                                      // its rule isn't true: keep, clear or set
+        if (send === null) continue;
+      }
+      if (send === null || lastSent[name] === send) continue;
+      changed[name] = send;
+      any = true;
+    }
+    if (!any) return;
+
+    captureBusy = true;
+    try {
+      const r = await send({ type: 'pushData', fields: changed, source: location.href });
+      if (r.ok) Object.assign(lastSent, changed);
+    } finally {
+      captureBusy = false;
+      if (captureAgain) { captureAgain = false; scheduleCapture(); }
+    }
+  }
+
+  // Every source on this page as it reads right now: name -> text (null = empty and skipped).
+  // Sources not on screen are left out.
+  function readSourcesNow() {
+    const now = {};
+    for (const { name, src } of pageSources()) {
+      const v = readSourceNow(src);
+      if (v !== undefined) now[name] = v;
+    }
+    return now;
+  }
+
+  // One source as it reads now: undefined = not on the page, null = empty (skipped), else the text.
+  //   text source:     the text after its label (or in its selector)
+  //   radio source:    the label of the selected option ("" while none is selected)
+  //   checkbox source: "ticked" or "unticked"
+  function readSourceNow(src) {
+    switch (Lib.sourceKind(src)) {
+      case 'radio': {
+        const group = findGroup({ question: src.question, group: src.group });
+        if (!group) return undefined;
+        const sel = selectedIn(group);
+        const v = sel ? normalize(optionLabel(sel)) : '';
+        return v === '' && !src.allowEmpty ? null : v;
+      }
+      case 'checkbox': {
+        const box = findCheckbox(src.checkbox);
+        return box ? (isSelected(box) ? 'ticked' : 'unticked') : undefined;
+      }
+      default: {
+        const el = locateSource(src);
+        return el ? readSource(el, src) : undefined;
+      }
+    }
+  }
+
+  // Rules on sources are checked on the source page. A source condition there means the value on
+  // this page now, or else the last one this page captured.
+  function sourceRuleContext(now) {
+    return { lookup: (n) => (now[n] !== undefined && now[n] !== null ? now[n] : lastSent[n]) };
+  }
+
+  // ---------------------------------------------------------------- fill
+
+  function scheduleFill() {
+    if (dead || fillTimer) return;
+    fillTimer = setTimeout(() => { fillTimer = null; runFill({ force: false, fetch: false }); }, 500);
+  }
+
+  function nativeSetValue(proto, el, value) {
+    const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+    if (desc && desc.set) desc.set.call(el, value);
+    else el.value = value;
+  }
+
+  // Sets a value so that the page's framework notices it: use the native setter, then fire the
+  // events a real user would cause.
+  function setFieldValue(el, value) {
+    value = String(value ?? '');
+
+    if (el instanceof HTMLInputElement) {
+      const type = (el.type || '').toLowerCase();
+      if (type === 'checkbox' || type === 'radio') {
+        const want = /^(true|1|yes|on|checked|x)$/i.test(value.trim());
+        if (el.checked !== want) el.click();
+        return true;
+      }
+      nativeSetValue(HTMLInputElement.prototype, el, value);
+    } else if (el instanceof HTMLTextAreaElement) {
+      nativeSetValue(HTMLTextAreaElement.prototype, el, value);
+    } else if (el instanceof HTMLSelectElement) {
+      const opts = Array.from(el.options);
+      const opt = opts.find((o) => o.value === value) || opts.find((o) => normLabel(o.text) === normLabel(value));
+      if (!opt) return false;
+      nativeSetValue(HTMLSelectElement.prototype, el, opt.value);
+    } else if (el.isContentEditable) {
+      el.textContent = value;
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: value }));
+      return true;
+    } else {
+      // Plain element (span, div...): just show the text.
+      el.textContent = value;
+      return true;
+    }
+
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  function currentValueOf(el) {
+    if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) return String(el.checked);
+    if (isFormField(el)) return el.value;
+    return el.textContent;
+  }
+
+  function storedLookup(data) {
+    const fields = (data && data.fields) || {};
+    return (name) => {
+      const entry = fields[name];
+      if (entry === undefined || entry === null) return undefined;
+      return typeof entry === 'object' ? (entry.value ?? undefined) : String(entry);
+    };
+  }
+
+  // The value a target would get right now: template, then transforms. null = data missing.
+  // env.listOptions: the field's dropdown list, for list tests in the transforms.
+  function targetValue(target, lookup, env = {}) {
+    const r = Lib.renderTemplate(target.value, lookup);
+    if (r.value === null) return { value: null, missing: r.missing };
+    return { value: Lib.applyTransforms(r.value, target.transform, mapping.formats, 0, env) };
+  }
+
+  // ---------------------------------------------------------------- the target field's dropdown list
+
+  // Field -> { options, listEl, at, pending }. A field's list is read once and kept (a new case
+  // builds a new field). Read after Ext filtered it by what was typed, it would be incomplete.
+  const listCache = new WeakMap();
+  const LIST_ITEMS = '.x-boundlist-item, [role="option"], option, li';
+  const LIST_BOXES = '.x-boundlist, [role="listbox"], .x-combo-list, ul.dropdown-menu';
+  // A list that couldn't be read is tried again: soon at first (it may still be loading), then less often.
+  const LIST_RETRY_MS = [2000, 5000, 15000];
+  const listRetryMs = (tries) => LIST_RETRY_MS[Math.min(tries, LIST_RETRY_MS.length) - 1];
+  const LIST_WAIT_MS = 2500;        // how long an opened list may take to show its options
+
+  const textsIn = (root, sel) => [...root.querySelectorAll(sel)]
+    .map((e) => normalize(e.textContent))
+    .filter((t, k, all) => t && all.indexOf(t) === k);
+
+  // The list box that belongs to the field, if the page says so (Ext sets aria-owns once it built it).
+  function ownedList(el) {
+    const holders = [el, el.closest('[role="combobox"]')].filter(Boolean);
+    for (const h of holders) {
+      for (const attr of ['aria-owns', 'aria-controls']) {
+        for (const id of (h.getAttribute(attr) || '').split(/\s+/).filter(Boolean)) {
+          const box = document.getElementById(id);
+          if (box) return box;
+        }
+      }
+    }
+    return null;
+  }
+
+  // The field's arrow button (Ext: .x-form-trigger next to the input).
+  // Looks in the field's surroundings, nearest first, up to the whole form row.
+  // The most specific kind wins: an Ext arrow, then any Ext trigger, then anything with "trigger" in
+  // its class. Never the field itself or a box around it: Ext 4 puts the text box in a cell called
+  // "x-form-trigger-input-cell", which comes before the arrow and must not be clicked instead.
+  function listTrigger(el) {
+    const TRIGGERS = ['.x-form-arrow-trigger', '.x-form-trigger', '[class*="trigger"]'];
+    const usable = (t) => t !== el && !t.contains(el) && isVisible(t);
+    for (let box = el.parentElement, up = 0; box && up < 5; box = box.parentElement, up++) {
+      for (const sel of TRIGGERS) {
+        const t = [...box.querySelectorAll(sel)].find(usable);
+        if (t) return t;
+      }
+      if (box.matches('.x-field, .x-form-item, tr')) break;
+    }
+    return null;
+  }
+
+  function readOptions(el, target, box) {
+    if (target.list) return textsIn(document, target.list);   // your own selector for the list's items
+    if (el instanceof HTMLSelectElement) return [...el.options].map((o) => normalize(o.textContent)).filter(Boolean);
+    return box ? textsIn(box, LIST_ITEMS) : [];
+  }
+
+  // Opens the dropdown, waits for its options, reads them and closes it again.
+  async function openAndRead(el, target) {
+    const before = new Set([...document.querySelectorAll(LIST_BOXES)].filter(isVisible));
+    const hadFocus = document.activeElement;
+    const trigger = listTrigger(el);
+    if (trigger) realClick(trigger);
+    else el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, bubbles: true }));
+
+    let box = null;
+    let options = [];
+    let lastCount = -1;
+    for (let waited = 0; waited < LIST_WAIT_MS; waited += 100) {
+      await new Promise((r) => setTimeout(r, 100));
+      box = ownedList(el) || [...document.querySelectorAll(LIST_BOXES)].find((b) => isVisible(b) && !before.has(b)) || box;
+      options = readOptions(el, target, box);
+      if (options.length && options.length === lastCount) break;   // loaded and no longer growing
+      lastCount = options.length;
+    }
+
+    // Close it: Escape, then the arrow again if it is still open; give focus back.
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    if (box && isVisible(box) && trigger) realClick(trigger);
+    if (document.activeElement === el && hadFocus !== el) {
+      el.blur();
+      if (hadFocus && hadFocus !== document.body && typeof hadFocus.focus === 'function') hadFocus.focus();
+    }
+    return { options, box, why: options.length ? null : whyNoOptions(trigger, box, target) };
+  }
+
+  // Why a dropdown read found no options, step by step, for the console. Counts and class names
+  // only (no option text), so it can be shared.
+  function whyNoOptions(trigger, box, target) {
+    const tag = (e) => `<${e.localName}${e.id ? ' id="' + e.id + '"' : ''}${e.className && typeof e.className === 'string' ? ' class="' + e.className.trim().slice(0, 120) + '"' : ''}>`;
+    const count = (root, sel) => { try { return root.querySelectorAll(sel).length; } catch { return 'bad selector'; } };
+    const lines = [];
+    lines.push(trigger ? `1. arrow found and clicked: ${tag(trigger)}` : '1. NO arrow found next to the field (pressed the Down key instead)');
+    if (target.list) {
+      lines.push(`2. your "list" selector ${target.list} matches ${count(document, target.list)} element(s) on the page`);
+    } else if (box) {
+      lines.push(`2. list found: ${tag(box)}, shown: ${isVisible(box)}`);
+      lines.push(`3. inside it: ${count(box, '.x-boundlist-item')} .x-boundlist-item, ${count(box, '[role="option"]')} [role=option], `
+        + `${count(box, 'li')} li, ${count(box, '*')} elements in all; "Loading" shown: ${/loading/i.test(box.textContent || '')}`);
+      const first = box.querySelector('li, [role="option"], .x-boundlist-item, tr, div div');
+      if (first) lines.push(`4. first item-like element: ${tag(first)}`);
+    } else {
+      const shown = [...document.querySelectorAll(LIST_BOXES)].filter(isVisible);
+      lines.push(`2. NO new list appeared. Lists shown on the page now: ${shown.length}${shown.length ? ' (' + shown.slice(0, 3).map(tag).join(', ') + ')' : ''}; `
+        + `.x-boundlist elements anywhere: ${count(document, '.x-boundlist')}; .x-boundlist-item anywhere: ${count(document, '.x-boundlist-item')}`);
+    }
+    return lines.join('\n');
+  }
+
+  // The field's list options, or null when it has none or they couldn't be read.
+  // open = false: only what is already known (the popup's report never opens anything).
+  async function listOptionsFor(el, target, open) {
+    let entry = listCache.get(el);
+    if (entry && entry.pending) return entry.pending;
+    if (entry && entry.options.length) return entry.options;
+
+    // Already in the page (a <select>, your selector, or a list Ext built earlier and hid)?
+    const known = readOptions(el, target, ownedList(el) || (entry && entry.listEl));
+    if (known.length) {
+      listCache.set(el, { options: known, at: Date.now() });
+      return known;
+    }
+    if (!open || el instanceof HTMLSelectElement) return null;
+    const tries = entry ? entry.tries || 0 : 0;   // failed reads so far
+    if (tries && Date.now() - entry.at < listRetryMs(tries)) return null;
+
+    const failed = (box, why) => {
+      const n = tries + 1;
+      listCache.set(el, { options: [], listEl: box, at: Date.now(), tries: n });
+      console.warn(`[FieldBridge] could not read the dropdown list of "${targetName(target)}" (try ${n}); trying again in ${listRetryMs(n) / 1000} s.`
+        + (n >= LIST_RETRY_MS.length ? ' If this keeps happening, set "list" on the target to a CSS selector for its items.' : '')
+        + (why ? '\n' + why : ''), el);
+      return null;
+    };
+    const pending = openAndRead(el, target).then(({ options, box, why }) => {
+      if (!options.length) return failed(box, why);
+      listCache.set(el, { options, listEl: box, at: Date.now() });
+      return options;
+    }).catch((e) => failed(null, `error while reading: ${e && e.message}`));
+    listCache.set(el, { options: [], at: Date.now(), tries, pending });
+    return pending;
+  }
+
+  // Already-read options only (no opening).
+  const knownListOptions = (el) => {
+    const entry = el && listCache.get(el);
+    return entry && entry.options.length ? entry.options : null;
+  };
+
+  // ---------------------------------------------------------------- click when it appears
+
+  // Elements already handled. A new case builds new elements, so it happens again; an element
+  // FieldBridge has handled is never touched twice (your own changes stand).
+  const clickSeen = new WeakSet();
+
+  const BUTTONS = 'button, [role=button], a.x-btn, input[type=submit], input[type=button]:not(.x-form-cb):not(.x-form-radio)';
+  const CHECKBOXES = 'input[type=checkbox], [role=checkbox], input.x-form-checkbox';
+  const CLICKABLE = 'a, button, [role=button], [role=tab], [role=menuitem], [role=link], [role=option], [onclick], label, li';
+
+  const buttonText = (el) => (el instanceof HTMLInputElement ? el.value : readText(el));
+
+  // Every visible element a click row points at, in page order (empty when none is on the page).
+  function findClickElements(c) {
+    const out = [];
+    switch (Lib.clickKind(c)) {
+      case 'button': {
+        const want = normLabel(c.button);
+        if (!want) break;
+        for (const el of document.querySelectorAll(BUTTONS)) {
+          if (normLabel(buttonText(el)).startsWith(want) && isVisible(el)) out.push(el);
+        }
+        break;
+      }
+      case 'checkbox': {
+        const want = normLabel(c.checkbox);
+        if (!want) break;
+        for (const el of document.querySelectorAll(CHECKBOXES)) {
+          if (normLabel(optionLabel(el)) === want && isVisible(el)) out.push(el);
+        }
+        break;
+      }
+      case 'option': {
+        const group = findGroup(Lib.cleanWhen({ question: c.question, group: c.group, selected: c.option }) || {});
+        const opt = group && group.length ? optionIn(group, c.option) : null;
+        if (opt) out.push(opt);
+        break;
+      }
+      case 'text': {
+        for (const el of textLabelElements(normLabel(c.text))) {
+          if (isVisible(el)) {
+            const target = el.closest(CLICKABLE) || el;
+            if (!out.includes(target)) out.push(target);
+          }
+        }
+        break;
+      }
+      case 'selector': {
+        for (const el of safeQueryAll(c.selector || '') || []) if (isVisible(el)) out.push(el);
+        break;
+      }
+      default: break;
+    }
+    return out;
+  }
+
+  // The first one (used by the picker to check what a row finds).
+  const findClickElement = (c) => findClickElements(c)[0] || null;
+
+  // Buttons, texts and selectors that were clicked: once one is hidden or gone, it is forgotten,
+  // so it is clicked again when it shows up again (Ext JS often reuses a hidden window).
+  const clickedShown = new Set();
+
+  function forgetHiddenClicks() {
+    for (const el of clickedShown) {
+      if (!el.isConnected || !isVisible(el)) {
+        clickedShown.delete(el);
+        clickSeen.delete(el);
+      }
+    }
+  }
+
+  // Runs every click row on this page. Returns the rows that clicked something.
+  function runClicks(lookup) {
+    forgetHiddenClicks();
+    const clicked = [];
+    const cache = { lookup };
+    for (const { c, i } of pageClickEntries()) {
+      if (pendingClicks.has(i)) continue;                                 // a delayed click is still waiting
+      if (Lib.cleanWhen(c.when) && !ruleHolds(c.when, cache)) continue;   // its rule isn't true (yet)
+      const kind = Lib.clickKind(c);
+      const delay = clickDelay(c);
+      const log = (el) => clickLog.set(i, { at: Date.now(), el: describeEl(el) });
+      // Clicks now, or after the row's delay. At that time it clicks only if the element is still
+      // showing and stillWanted() says so; otherwise it is let go (handled = false) to be tried again.
+      const act = (el, handledKey, stillWanted = () => true) => {
+        if (!delay) {
+          realClick(el);
+          log(el);
+          clicked.push(Lib.describeClick(c));
+          return;
+        }
+        clicked.push(`${Lib.describeClick(c)} (in ${delay / 1000} s)`);
+        const timer = setTimeout(() => {
+          pendingClicks.delete(i);
+          if (el.isConnected && isVisible(el) && stillWanted()) {
+            realClick(el);
+            log(el);
+          } else {
+            clickSeen.delete(handledKey);
+            clickedShown.delete(handledKey);
+          }
+        }, delay);
+        pendingClicks.set(i, { el, due: Date.now() + delay, timer });
+      };
+      const candidates = findClickElements(c);
+
+      if (kind === 'option') {
+        const el = candidates[0];
+        if (!el) continue;
+        // Radio: only when nothing in the group is chosen; the whole group counts as handled.
+        const group = groupOf(el);
+        const box = group[0].closest(GROUP_BOX) || group[0];
+        if (clickSeen.has(box)) continue;
+        clickSeen.add(box);
+        if (selectedIn(group)) continue;
+        act(el, box, () => !selectedIn(groupOf(el)));   // you chose something meanwhile: leave it
+        continue;
+      }
+
+      // The first match not handled yet (an earlier one may still be on the page).
+      const onlyIf = c.onlyIfText ? String(c.onlyIfText).toLowerCase() : '';
+      const el = candidates.find((e) => !clickSeen.has(e)
+        && (!onlyIf || String(e.textContent || '').toLowerCase().includes(onlyIf)));
+      if (!el) continue;
+
+      if (kind === 'checkbox') {
+        clickSeen.add(el);                            // once: your own tick or untick stands
+        const want = c.state !== 'unticked';
+        if (isSelected(el) === want) continue;       // already as wanted
+        act(el, el, () => isSelected(el) !== want);
+        continue;
+      }
+
+      clickSeen.add(el);
+      clickedShown.add(el);                           // clicked again if it is hidden and shown again
+      act(el, el);
+    }
+    return clicked;
+  }
+
+  // Row index -> { el, due, timer }: clicks waiting for their row's "delay".
+  const pendingClicks = new Map();
+
+  // The row's "delay" in milliseconds (0 = click at once).
+  function clickDelay(c) {
+    const ms = Math.round(Number(c.delay));
+    return Number.isFinite(ms) && ms > 0 ? ms : 0;
+  }
+
+  // ---------------------------------------------------------------- click report (for the popup)
+
+  const clickLog = new Map();   // row index -> { at, el }: the last thing that row clicked
+
+  // '#button-6109 "Complete"' — enough to tell two elements apart.
+  function describeEl(el) {
+    const text = normalize(el instanceof HTMLInputElement && !el.matches(RADIO) && !el.matches(CHECKBOXES)
+      ? el.value
+      : (el.matches(RADIO) || el.matches(CHECKBOXES) ? optionLabel(el) : (el.innerText ?? el.textContent))).slice(0, 40);
+    return `${el.id ? '#' + el.id + ' ' : ''}"${text}"`;
+  }
+
+  // What a click row would do right now, and why — without clicking anything.
+  function explainClick(c, i, ctx) {
+    const kind = Lib.clickKind(c);
+    const matches = findClickElements(c);
+    const boxOf = (e) => { const g = groupOf(e); return g[0].closest(GROUP_BOX) || g[0]; };
+    const handled = (e) => (kind === 'option' ? clickSeen.has(boxOf(e)) : clickSeen.has(e));
+    const onlyIf = c.onlyIfText ? String(c.onlyIfText).toLowerCase() : '';
+    const fits = (e) => !onlyIf || String(e.textContent || '').toLowerCase().includes(onlyIf);
+
+    let verdict;
+    const pending = pendingClicks.get(i);
+    if (pending) {
+      const left = Math.max(0, (pending.due - Date.now()) / 1000).toFixed(1);
+      verdict = `Ready: will click ${describeEl(pending.el)} in ${left} s (its delay), if it is still showing then.`;
+    } else if (!settings.autoFill) {
+      verdict = 'Auto-fill is off in this browser, so nothing is clicked by itself (Fill now still clicks).';
+    } else if (Lib.cleanWhen(c.when) && !ruleHolds(c.when, ctx)) {
+      verdict = 'Waiting: its rule isn\'t true.';
+    } else if (!matches.length) {
+      verdict = 'Waiting: nothing visible on this page matches.';
+    } else if (kind === 'option') {
+      const group = groupOf(matches[0]);
+      verdict = handled(matches[0])
+        ? 'Done for this group (it is selected again only if the group is rebuilt).'
+        : selectedIn(group) ? 'Nothing to do: the group already has a selection.' : 'Ready: will be selected on the next check.';
+    } else {
+      const fresh = matches.filter((e) => !handled(e));
+      if (!fresh.length) {
+        verdict = kind === 'checkbox'
+          ? 'Done: handled once for this checkbox (your own tick stands).'
+          : 'Done: already clicked. It is clicked again only after it is hidden or removed and then shown again.';
+      } else if (!fresh.some(fits)) {
+        verdict = `Waiting: its text doesn't contain "${c.onlyIfText}".`;
+      } else if (kind === 'checkbox' && isSelected(fresh.find(fits)) === (c.state !== 'unticked')) {
+        verdict = `Nothing to do: already ${c.state === 'unticked' ? 'unticked' : 'ticked'}.`;
+      } else {
+        verdict = `Ready: will click ${describeEl(fresh.find(fits))} on the next check`
+          + (clickDelay(c) ? `, ${clickDelay(c) / 1000} s after it is found.` : '.');
+      }
+    }
+    const log = clickLog.get(i);
+    return {
+      index: i,
+      rule: ruleExplained(c.when, ctx),
+      name: Lib.describeClick(c),
+      matches: matches.map((e) => describeEl(e) + (handled(e) ? ' — already handled' : '')),
+      verdict,
+      lastClicked: log ? `${log.el} at ${new Date(log.at).toLocaleTimeString()}` : '',
+    };
+  }
+
+  async function getData(fetch) {
+    if (fetch || !cachedData) {
+      const r = await send({ type: 'getData' });
+      if (!r.ok) return { error: r.error };
+      cachedData = r.result || {};
+    }
+    return { data: cachedData };
+  }
+
+  // force: overwrite even if we filled this element with the same value before, or it has focus.
+  // fetch: get fresh data from the server (otherwise reuse the last fetch).
+  async function runFill({ force, fetch }) {
+    // Captured values first: rules can depend on them ("callNumber has text").
+    const d = (pageTargets().length || pageClicks().length) ? await getData(fetch) : { data: null };
+    const lookup = storedLookup(d.data);
+
+    // Clicks next (e.g. pre-selecting "Yes"), so the rules below already see the result.
+    const clicked = runClicks(lookup);
+    if (clicked.length) await new Promise((r) => setTimeout(r, 150));
+
+    const fields = fieldsOnPage(lookup);
+    // Lists hold field names so the popup can merge results from several frames.
+    const result = { total: fields.length, filled: [], unchanged: [], cleared: [], missingElement: [], missingData: [], failed: [], clicked };
+    if (!fields.length) return result;
+    if (d.error) return { ...result, error: d.error };
+
+    for (const field of fields) {
+      const name = field.name;
+      const target = field.active;
+
+      if (!target) {
+        // No rule applies right now: clear the field, but only if it still holds what we put in.
+        const el = locateTarget(field.rules[0]);
+        if (el && lastFilled.has(el) && currentValueOf(el) === lastFilled.get(el) && currentValueOf(el) !== '') {
+          setFieldValue(el, '');
+          lastFilled.delete(el);
+          result.cleared.push(name);
+        } else {
+          result.unchanged.push(name);
+        }
+        if (el) lastRule.set(el, '(none)');
+        continue;
+      }
+      // Switching the option to another rule refills the field, even if it was edited.
+      const ruleId = Lib.whenKey(target.when) + '|' + JSON.stringify(target.value ?? '');
+
+      // Transforms that look at the field's dropdown list need it read first (opening it once if needed).
+      let env = {};
+      if (Lib.usesList(target.transform, mapping.formats)) {
+        const field = locateTarget(target);
+        if (field && Lib.renderTemplate(target.value, lookup).value !== null && (force || document.activeElement !== field)) {
+          env = { listOptions: await listOptionsFor(field, target, true) };
+        }
+      }
+      const tv = targetValue(target, lookup, env);
+      if (tv.value === null) { result.missingData.push(`${name} (needs ${tv.missing.join(', ')})`); continue; }
+      const value = tv.value;
+
+      const el = locateTarget(target);
+      if (!el) { result.missingElement.push(name); continue; }
+
+      const ruleChanged = lastRule.has(el) && lastRule.get(el) !== ruleId;
+      if (!force) {
+        if (document.activeElement === el) continue; // don't fight someone typing in it
+        if (!ruleChanged && lastFilled.get(el) === value) { result.unchanged.push(name); continue; }
+        if (currentValueOf(el) === value) { lastFilled.set(el, value); lastRule.set(el, ruleId); result.unchanged.push(name); continue; }
+      }
+
+      if (setFieldValue(el, value)) {
+        lastFilled.set(el, value);
+        lastRule.set(el, ruleId);
+        result.filled.push(name);
+      } else {
+        result.failed.push(name);
+      }
+    }
+    return result;
+  }
+
+  // ---------------------------------------------------------------- status (for the popup)
+
+  async function pageStatus() {
+    const d = await getData(true);
+    const lookup = storedLookup(d.data);
+    forgetHiddenClicks();
+    const ctx = { lookup, noOpen: true };   // the report never opens a dropdown
+    const now = readSourcesNow();
+    const srcCtx = { ...sourceRuleContext(now), noOpen: true };
+    return {
+      url: location.href,
+      autoFill: !!settings.autoFill,
+      captureEnabled: !!settings.captureEnabled,
+      dataError: d.error || null,
+      clicks: pageClickEntries().map(({ c, i }) => explainClick(c, i, ctx)),
+      sources: pageSources().map(({ name, src }) => {
+        const found = now[name] !== undefined;
+        const rule = ruleExplained(src.when, srcCtx);
+        const stored = lookup(name);
+        let state = 'ok';
+        let note = '';
+        if (!found) { state = 'bad'; note = 'not on this page'; }
+        else if (rule && !rule.ok) {
+          const other = Lib.sourceOtherwise(src);
+          state = 'wait';
+          note = other === null ? 'rule not true: kept' : other === '' ? 'rule not true: cleared' : `rule not true: set to "${other}"`;
+        }
+        else if (now[name] === null) { state = 'wait'; note = 'empty: skipped'; }
+        else note = 'captured';
+        return {
+          name, found, value: found ? now[name] : null, stored: stored ?? null, state, note, rule,
+        };
+      }),
+      targets: fieldsOnPage(lookup).map((f) => {
+        const t = f.active;
+        const rows = f.rules.map((r, k) => ({
+          n: k + 1,
+          words: Lib.describeWhen(r.when),
+          rule: ruleExplained(r.when, ctx),
+          active: r === t,
+        }));
+        const base = { name: f.name, rows, ruleCount: f.rules.length };
+        if (!t) return { ...base, found: !!locateTarget(f.rules[0]), value: null, state: 'wait', note: 'no rule applies' };
+        const field = locateTarget(t);
+        const usesList = Lib.usesList(t.transform, mapping.formats);
+        const options = usesList ? knownListOptions(field) : null;
+        const tv = targetValue(t, lookup, { listOptions: options });
+        const notes = [];
+        if (f.rules.length > 1) notes.push(`rule ${f.rules.indexOf(t) + 1} of ${f.rules.length} applies`);
+        if (usesList) notes.push(options ? `its list: ${options.length} options` : 'its list is not read yet');
+        return {
+          ...base,
+          found: !!field,
+          value: tv.value,
+          state: !field ? 'bad' : tv.value === null ? 'wait' : 'ok',
+          note: [tv.value === null ? `needs ${tv.missing.join(', ')}` : '', ...notes].filter(Boolean).join(' · '),
+          current: field ? currentValueOf(field) : null,
+        };
+      }),
+    };
+  }
+
+  // ---------------------------------------------------------------- selector building (fallback)
+
+  const TEST_ATTRS = ['data-testid', 'data-test-id', 'data-test', 'data-cy', 'data-qa', 'data-field', 'data-name'];
+
+  // Filters out generated class names / ids (CSS-in-JS hashes, React useId, numeric ids...).
+  function isStableToken(s) {
+    if (!s || s.length > 40) return false;
+    if (/^(css|sc|jsx|emotion|styled|svelte|tw)-/i.test(s)) return false;
+    if (/[:]/.test(s) || /^[_-]/.test(s)) return false;
+    if (/\d{3,}/.test(s)) return false;
+    if (/^[A-Za-z0-9]{5,}$/.test(s) && /\d/.test(s) && /[A-Za-z]/.test(s)) return false;
+    if (/^[A-Za-z]{5,8}$/.test(s) && /[a-z][A-Z]/.test(s) && /[A-Z].*[A-Z]/.test(s)) return false;
+    return true;
+  }
+
+  // CSS-modules classes look like "Card_title__3xYz1": keep the stable prefix.
+  function cssModulePrefix(s) {
+    const m = s.match(/^([A-Za-z][\w-]*?__)([\w-]{5,10})$/);
+    if (!m) return null;
+    const suffix = m[2];
+    return /\d/.test(suffix) || /[a-z][A-Z]|[A-Z][a-z]/.test(suffix) ? m[1] : null;
+  }
+
+  const cssAttr = (v) => String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+
+  function describeNode(node) {
+    const tag = node.localName;
+
+    if (node.id && isStableToken(node.id) && !/^\d/.test(node.id)) {
+      return { part: '#' + CSS.escape(node.id), anchor: true };
+    }
+    for (const a of TEST_ATTRS) {
+      const v = node.getAttribute(a);
+      if (v && v.length <= 60) return { part: `${tag}[${a}="${cssAttr(v)}"]`, anchor: true };
+    }
+    const nameAttr = node.getAttribute('name');
+    if (nameAttr && isStableToken(nameAttr) && /^(input|textarea|select|button|form)$/.test(tag)) {
+      return { part: `${tag}[name="${cssAttr(nameAttr)}"]`, anchor: true };
+    }
+
+    let part = CSS.escape(tag);
+    const stable = [];
+    const modules = [];
+    for (const c of Array.from(node.classList)) {
+      const prefix = cssModulePrefix(c);
+      if (prefix) modules.push(`[class*="${cssAttr(prefix)}"]`);
+      else if (isStableToken(c)) stable.push('.' + CSS.escape(c));
+    }
+    part += stable.slice(0, 2).join('') + modules.slice(0, 1).join('');
+
+    const parent = node.parentElement;
+    if (parent) {
+      const siblings = Array.from(parent.children);
+      const same = siblings.filter((ch) => safeMatches(ch, part));
+      if (same.length > 1) {
+        const idx = siblings.filter((ch) => ch.localName === tag).indexOf(node) + 1;
+        part += `:nth-of-type(${idx})`;
+      }
+    }
+    return { part, anchor: false };
+  }
+
+  function isUniqueFor(selector, el) {
+    const all = safeQueryAll(selector);
+    return !!all && all.length === 1 && all[0] === el;
+  }
+
+  function buildSelector(el) {
+    const parts = [];
+    let node = el;
+    let anchored = false;
+    while (node && node.nodeType === 1 && node !== document.documentElement) {
+      const d = describeNode(node);
+      parts.unshift(d.part);
+      anchored = anchored || d.anchor;
+      const sel = parts.join(' > ');
+      if ((anchored || parts.length >= 2) && isUniqueFor(sel, el)) return sel;
+      node = node.parentElement;
+    }
+    return parts.join(' > ');
+  }
+
+  function resolveFillable(el) {
+    if (safeMatches(el, FILLABLE)) return el;
+    const up = el.closest(FILLABLE);
+    if (up) return up;
+    const inside = el.querySelectorAll(FILLABLE);
+    if (inside.length === 1) return inside[0];
+    const label = el.closest('label');
+    if (label && label.control) return label.control;
+    return el;
+  }
+
+  // ---------------------------------------------------------------- picker UI
+
+  const UI_CSS = `
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .box { position: fixed; pointer-events: none; border: 2px solid #2f7cf6; background: rgba(47,124,246,.12);
+           border-radius: 3px; display: none; z-index: 1; }
+    .box.picked { border-color: #18a058; background: rgba(24,160,88,.14); }
+    .box.other { border-color: #d98a00; background: rgba(217,138,0,.14); }
+    .hint { position: fixed; top: 12px; left: 50%; transform: translateX(-50%); background: #1d2433; color: #fff;
+            padding: 8px 14px; border-radius: 8px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.3);
+            pointer-events: none; display: none; z-index: 2; }
+    .panel { position: fixed; right: 16px; bottom: 16px; width: 390px; max-width: calc(100vw - 32px);
+             max-height: calc(100vh - 32px); overflow: auto; pointer-events: auto;
+             background: #fff; color: #1d2433; border-radius: 10px; padding: 14px;
+             box-shadow: 0 8px 32px rgba(0,0,0,.35); font-size: 13px; z-index: 3; }
+    .panel[hidden], [hidden] { display: none !important; }
+    .title { font-weight: 600; font-size: 14px; margin-bottom: 10px; }
+    label { display: block; margin-bottom: 8px; font-weight: 500; }
+    .help { font-weight: 400; color: #5b6475; font-size: 12px; }
+    input, textarea, select { display: block; width: 100%; margin-top: 3px; padding: 6px 8px; font-size: 13px;
+                      border: 1px solid #c5ccd8; border-radius: 6px; background: #fff; color: #1d2433; }
+    select:disabled { opacity: .55; }
+    textarea { font-family: Consolas, monospace; font-size: 12px; resize: vertical; }
+    .dim { opacity: .55; }
+    .when-box { border-top: 1px solid #e3e7ee; padding-top: 8px; margin-top: 4px; }
+    .ck-row-option { margin-bottom: 8px; }
+    .when-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
+    .when-row input { margin-top: 0; }
+    .when-state.good { color: #18794e; }
+    .when-state.bad { color: #c62828; }
+    .lookup { margin: 2px 0 8px; font-size: 12px; }
+    .lookup.good { color: #18794e; }
+    .lookup.warn { color: #a15c00; }
+    .lookup.bad { color: #c62828; }
+    .plabel { font-weight: 500; margin-bottom: 3px; }
+    .preview { background: #f2f4f8; border-radius: 6px; padding: 6px 8px; max-height: 70px; overflow: auto;
+               white-space: pre-wrap; word-break: break-word; color: #333; min-height: 28px; }
+    .note { color: #a15c00; margin: 6px 0 0; }
+    .err { color: #c62828; margin-top: 6px; }
+    .row { display: flex; gap: 6px; margin-top: 12px; align-items: center; }
+    .sp { flex: 1; }
+    button { font-size: 13px; padding: 6px 10px; border-radius: 6px; border: 1px solid #c5ccd8; background: #f7f8fa;
+             color: #1d2433; cursor: pointer; }
+    button:hover { background: #eceff4; }
+    button.primary { background: #2f7cf6; border-color: #2f7cf6; color: #fff; }
+    button.primary:hover { background: #1f68da; }
+    .toasts { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex;
+              flex-direction: column; gap: 6px; align-items: center; pointer-events: none; z-index: 4; }
+    .toast { background: #1d2433; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px;
+             box-shadow: 0 4px 16px rgba(0,0,0,.3); }
+    .toast.error { background: #c62828; }
+    @media (prefers-color-scheme: dark) {
+      .panel { background: #1f2430; color: #e6e9ef; }
+      input, textarea, select { background: #151922; color: #e6e9ef; border-color: #3a4152; }
+      .preview { background: #151922; color: #d5d9e0; }
+      .help { color: #9aa3b5; }
+      .lookup.good { color: #4cc38a; }
+      button { background: #2a3040; color: #e6e9ef; border-color: #3a4152; }
+      button:hover { background: #343b4e; }
+    }
+  `;
+
+  const UI_HTML = `
+    <div class="box"></div>
+    <div class="hint"></div>
+    <div class="panel" hidden>
+      <div class="title"></div>
+      <div class="for-click">
+        <label>Kind
+          <select class="ck-kind">
+            <option value="button">Button (found by the start of its text)</option>
+            <option value="checkbox">Checkbox (found by its label)</option>
+            <option value="option">Radio option (question + option)</option>
+            <option value="text">Text (any element showing exactly this)</option>
+            <option value="selector">Selector (CSS, last resort)</option>
+          </select>
+        </label>
+        <label class="ck-row-find"><span class="ck-find-label">Text</span>
+          <input class="ck-find" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="ck-row-state">When it appears
+          <select class="ck-state">
+            <option value="ticked">make sure it is ticked</option>
+            <option value="unticked">make sure it is unticked</option>
+          </select>
+        </label>
+        <div class="ck-row-option">
+          <div class="plabel">Group and option to select</div>
+          <div class="when-row">
+            <input class="ck-q" autocomplete="off" spellcheck="false" placeholder="Question, or one option of the group">
+            <input class="ck-opt" autocomplete="off" spellcheck="false" placeholder="Option to select">
+          </div>
+        </div>
+        <label class="ck-row-only">Only if its text contains <span class="help">(empty = always; e.g. ✗ stops once the status changes)</span>
+          <input class="ck-only" autocomplete="off" spellcheck="false">
+        </label>
+      </div>
+      <label class="for-source">Source name <span class="help">(used in target templates as {name})</span>
+        <input class="name" autocomplete="off" spellcheck="false" placeholder="e.g. patientName">
+      </label>
+      <label class="for-label">Label text <span class="help">(matched ignoring case, spaces and punctuation)</span>
+        <input class="label" autocomplete="off" spellcheck="false" placeholder="e.g. First and Last Name">
+      </label>
+      <div class="lookup"></div>
+      <label class="for-target">Fill with
+        <select class="fill"></select>
+      </label>
+      <label class="for-target custom-row">Template <span class="help">({name} inserts a source, e.g. {patientFirst} {patientLast})</span>
+        <input class="value" autocomplete="off" spellcheck="false" placeholder="{patientFirst} {patientLast}">
+      </label>
+      <label class="for-target">Backup <span class="help">(used when the above has no data yet)</span>
+        <select class="backup"></select>
+      </label>
+      <div class="for-rule when-box">
+        <div class="plabel">Only when <span class="help when-help">(optional; leave empty for the default rule)</span></div>
+        <div class="when-row">
+          <input class="when-q" autocomplete="off" spellcheck="false" placeholder="Question, or one option of the group">
+          <input class="when-sel" autocomplete="off" spellcheck="false" placeholder="Selected option">
+        </div>
+        <div class="when-row">
+          <button class="pick-option" title="Click a radio option on the page">Pick option</button>
+          <button class="clear-when" title="No rule: this is the default">Clear</button>
+          <span class="when-state help"></span>
+        </div>
+      </div>
+      <label class="for-selector">Selector <span class="help">(only used when Label text is empty)</span>
+        <textarea class="selector" rows="2" spellcheck="false"></textarea>
+      </label>
+      <label>Page (URL pattern)
+        <input class="url" autocomplete="off" spellcheck="false">
+      </label>
+      <div class="plabel"></div>
+      <div class="preview"></div>
+      <div class="note"></div>
+      <div class="err"></div>
+      <div class="row">
+        <button class="parent" title="Select the parent element instead">&#9650; Parent</button>
+        <button class="repick">Re-pick</button>
+        <span class="sp"></span>
+        <button class="cancel">Cancel</button>
+        <button class="save primary">Save</button>
+      </div>
+    </div>
+    <div class="toasts"></div>
+  `;
+
+  const ui = { host: null, root: null };
+  const $ = (sel) => ui.root.querySelector(sel);
+
+  // The UI host covers the viewport but lets clicks through (pointer-events: none); only the panel
+  // takes clicks. Where supported it is put in the browser's top layer as a popover, so it is drawn
+  // above everything, including native <dialog>s and other popovers, whatever their z-index.
+  const HOST_STYLE = [
+    'all: initial', 'position: fixed', 'inset: 0', 'width: 100vw', 'height: 100vh', 'max-width: none',
+    'max-height: none', 'margin: 0', 'padding: 0', 'border: 0', 'background: transparent',
+    'overflow: visible', 'pointer-events: none', 'display: block', 'z-index: 2147483647',
+  ].map((d) => d + ' !important').join('; ');
+
+  function raiseUi() {
+    const host = ui.host;
+    if (!host || typeof host.showPopover !== 'function') return;
+    try {
+      // Re-showing moves it to the top of the top layer (above anything opened since).
+      if (host.matches(':popover-open')) host.hidePopover();
+      host.showPopover();
+    } catch { /* not supported or not connected; the z-index still applies */ }
+  }
+
+  function ensureUi() {
+    if (ui.host && ui.host.isConnected) return;
+    const host = document.createElement('fieldbridge-ui');
+    host.setAttribute('style', HOST_STYLE);
+    if (typeof host.showPopover === 'function') host.setAttribute('popover', 'manual');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>${UI_CSS}</style>${UI_HTML}`;
+    // Keep the page's own keyboard shortcuts from reacting to typing in our panel.
+    for (const t of ['keydown', 'keyup', 'keypress']) {
+      host.addEventListener(t, (e) => { if (e.key !== 'Escape') e.stopPropagation(); });
+    }
+    (document.body || document.documentElement).appendChild(host);
+    ui.host = host;
+    ui.root = root;
+    raiseUi();
+
+    $('.selector').addEventListener('input', updateLookup);
+    $('.label').addEventListener('input', updateLookup);
+    $('.name').addEventListener('input', updateNote);
+    $('.value').addEventListener('input', updateNote);
+    $('.fill').addEventListener('change', onFillChanged);
+    $('.backup').addEventListener('change', updateNote);
+    $('.ck-kind').addEventListener('change', onClickKindChanged);
+    $('.ck-state').addEventListener('change', updateLookup);
+    for (const sel of ['.ck-find', '.ck-q', '.ck-opt', '.ck-only']) {
+      $(sel).addEventListener('input', updateLookup);
+      $(sel).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); savePick(); } });
+    }
+    $('.when-q').addEventListener('input', onWhenEdited);
+    $('.when-sel').addEventListener('input', onWhenEdited);
+    $('.pick-option').addEventListener('click', () => {
+      picker.subPick = !picker.subPick;
+      $('.pick-option').textContent = picker.subPick ? 'Click an option on the page…' : 'Pick option';
+      if (!picker.subPick) placeBox(picker.selected);
+    });
+    $('.clear-when').addEventListener('click', () => {
+      $('.when-q').value = '';
+      $('.when-sel').value = '';
+      onWhenEdited();
+    });
+    for (const sel of ['.name', '.label', '.value', '.url']) {
+      $(sel).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); savePick(); } });
+    }
+    $('.parent').addEventListener('click', () => {
+      const p = picker.selected && picker.selected.parentElement;
+      if (p && p !== document.documentElement && p !== document.body) selectElement(p);
+    });
+    $('.repick').addEventListener('click', () => {
+      picker.selected = null;
+      $('.panel').hidden = true;
+      $('.box').classList.remove('picked', 'other');
+      showHint();
+    });
+    $('.cancel').addEventListener('click', () => stopPicker());
+    $('.save').addEventListener('click', savePick);
+  }
+
+  function toast(text, isError = false) {
+    ensureUi();
+    const div = document.createElement('div');
+    div.className = 'toast' + (isError ? ' error' : '');
+    div.textContent = text;
+    raiseUi();
+    $('.toasts').appendChild(div);
+    setTimeout(() => div.remove(), isError ? 5000 : 2500);
+  }
+
+  function placeBox(el, cls = null) {
+    const box = $('.box');
+    box.classList.remove('other');
+    if (cls) box.classList.add(cls);
+    if (!el) { box.style.display = 'none'; return; }
+    const r = el.getBoundingClientRect();
+    box.style.display = 'block';
+    box.style.left = r.left - 2 + 'px';
+    box.style.top = r.top - 2 + 'px';
+    box.style.width = r.width + 4 + 'px';
+    box.style.height = r.height + 4 + 'px';
+  }
+
+  const picker = { active: false, mode: null, hovered: null, selected: null, shown: null, subPick: false };
+  const BLOCKED = ['mousedown', 'mouseup', 'pointerdown', 'pointerup', 'dblclick', 'auxclick', 'touchstart', 'touchend'];
+
+  const isOurs = (e) => !!ui.host && e.composedPath().includes(ui.host);
+
+  const MEDIA = 'img,svg,canvas,video,picture,input,textarea,select,button,[contenteditable=""],[contenteditable="true"]';
+
+  // Something with visible content of its own, as opposed to an empty overlay / wrapper.
+  function hasContent(el) {
+    if (safeMatches(el, MEDIA)) return true;
+    for (const n of el.childNodes) {
+      if (n.nodeType === Node.TEXT_NODE && n.nodeValue.trim()) return true;
+    }
+    return normalize(el.textContent) !== '' && el.children.length > 0;
+  }
+
+  // Ask the browser what is under the point (like DevTools does) instead of trusting the event
+  // target, so transparent overlays on top of the content are looked through.
+  function elementAt(x, y, fallback) {
+    let stack = [];
+    try { stack = document.elementsFromPoint(x, y); } catch { /* old browser */ }
+    stack = stack.filter((el) => el !== ui.host && el !== document.documentElement && el !== document.body);
+    const deepen = (el) => {
+      let cur = el;
+      while (cur && cur.shadowRoot) {
+        let inner = null;
+        try { inner = cur.shadowRoot.elementFromPoint(x, y); } catch { break; }
+        if (!inner || inner === cur) break;
+        cur = inner;
+      }
+      return cur;
+    };
+    const chosen = stack.find(hasContent) || stack[0] || fallback;
+    return chosen ? deepen(chosen) : null;
+  }
+
+  function pickTargetFromEvent(e) {
+    let fallback = e.composedPath()[0];
+    if (!(fallback instanceof Element)) fallback = e.target instanceof Element ? e.target : null;
+    const el = elementAt(e.clientX, e.clientY, fallback);
+    if (!el) return null;
+    if (picker.mode === 'click') return clickableFromEvent(e, el);
+    return picker.mode === 'target' ? resolveFillable(el) : el;
+  }
+
+  // Click mode: the radio option, checkbox or button under the mouse (clicking a label counts),
+  // or else the element itself.
+  function clickableFromEvent(e, el) {
+    const radio = radioFromEvent(e);
+    if (radio) return radio;
+    const label = el.closest('label');
+    if (label && label.control && label.control.matches(CHECKBOXES)) return label.control;
+    const box = el.closest(CHECKBOXES) || el.closest('.x-form-type-checkbox, .x-form-cb-wrap')?.querySelector(CHECKBOXES);
+    if (box) return box;
+    return el.closest(BUTTONS) || el;
+  }
+
+  // The stable start of a button's text: "Check Account Alerts     Status: ✗" -> "Check Account Alerts".
+  function buttonStartText(el) {
+    const raw = el instanceof HTMLInputElement ? el.value : String(el.textContent || '');
+    const first = raw.split(/[\s ]{2,}|[✗✓✔✘☐☑•|]/).map(normalize).find(Boolean) || normalize(raw);
+    return first.replace(/\s*[:：]\s*$/, '');
+  }
+
+  // Click mode: what kind of element was picked, and how to find it again.
+  function detectClick(el) {
+    if (el.matches(RADIO)) {
+      const group = groupOf(el);
+      const question = questionBefore(group);
+      const names = group.map(optionLabel).filter(Boolean);
+      return question
+        ? { kind: 'option', question, option: optionLabel(el) }
+        : { kind: 'option', group: names.slice().sort((a, b) => b.length - a.length)[0] || '', option: optionLabel(el) };
+    }
+    if (el.matches(CHECKBOXES)) return { kind: 'checkbox', checkbox: optionLabel(el), state: 'ticked' };
+    if (el.matches(BUTTONS)) {
+      const raw = el instanceof HTMLInputElement ? el.value : String(el.textContent || '');
+      const mark = (raw.match(/[✗✘☐]/) || [])[0];
+      return { kind: 'button', button: buttonStartText(el), ...(mark ? { onlyIfText: mark } : {}) };
+    }
+    const text = readText(el);
+    if (text && text.length <= 60) return { kind: 'text', text };
+    return { kind: 'selector', selector: buildSelector(el) };
+  }
+
+  // Fills the click part of the panel from a detected row.
+  function setClickPanel(d) {
+    $('.ck-kind').value = d.kind;
+    $('.ck-find').value = d.button ?? d.checkbox ?? d.text ?? '';
+    $('.ck-state').value = d.state === 'unticked' ? 'unticked' : 'ticked';
+    $('.ck-q').value = d.question || d.group || '';
+    $('.ck-opt').value = d.option || '';
+    $('.ck-only').value = d.onlyIfText || '';
+    if (d.kind === 'selector') $('.selector').value = d.selector;
+    onClickKindChanged();
+  }
+
+  function onClickKindChanged() {
+    const kind = $('.ck-kind').value;
+    $('.ck-row-find').hidden = !['button', 'checkbox', 'text'].includes(kind);
+    $('.ck-find-label').textContent = kind === 'button' ? 'Start of the button text' : kind === 'checkbox' ? 'Checkbox label' : 'Exact text shown';
+    $('.ck-row-state').hidden = kind !== 'checkbox';
+    $('.ck-row-option').hidden = kind !== 'option';
+    $('.ck-row-only').hidden = !['button', 'text', 'selector'].includes(kind);
+    $('.for-selector').hidden = kind !== 'selector';
+    updateLookup();
+  }
+
+  // The click row the panel describes.
+  function panelClick() {
+    const kind = $('.ck-kind').value;
+    const row = { url: $('.url').value.trim() };
+    if (kind === 'button') row.button = $('.ck-find').value.trim();
+    if (kind === 'checkbox') { row.checkbox = $('.ck-find').value.trim(); row.state = $('.ck-state').value; }
+    if (kind === 'text') row.text = $('.ck-find').value.trim();
+    if (kind === 'selector') row.selector = $('.selector').value.trim();
+    if (kind === 'option') {
+      const t = $('.ck-q').value.trim();
+      const isOption = Array.from(document.querySelectorAll(RADIO)).some((o) => normLabel(optionLabel(o)) === normLabel(t));
+      row[isOption ? 'group' : 'question'] = t;
+      row.option = $('.ck-opt').value.trim();
+    }
+    const only = $('.ck-only').value.trim();
+    if (only && ['button', 'text', 'selector'].includes(kind)) row.onlyIfText = only;
+    const when = panelWhen();
+    if (when) row.when = when;
+    return row;
+  }
+
+  // Same element? (A picked radio/checkbox and its wrapper, or a button and its inner text, count.)
+  const sameClickTarget = (found, picked) => !!found && !!picked && (found === picked || found.contains(picked) || picked.contains(found));
+
+  // Tell the picker in every other frame of this tab to stop (except = this frame keeps going).
+  function broadcastPickerStop(keepThisFrame) {
+    send({ type: 'pickerBroadcast', except: keepThisFrame ? FRAME_TOKEN : null });
+  }
+
+  function showHint() {
+    // One banner per tab: the top page shows it (its top layer is above any iframe).
+    if (!IS_TOP) return;
+    const h = $('.hint');
+    h.textContent = picker.mode === 'source'
+      ? 'FieldBridge: click the value to capture  ·  Esc to cancel'
+      : picker.mode === 'click'
+        ? 'FieldBridge: click what should be clicked for you (button, checkbox, option, tab…)  ·  Esc to cancel'
+        : 'FieldBridge: click the field to fill  ·  Esc to cancel';
+    h.style.display = 'block';
+  }
+
+  function startPicker(mode) {
+    stopPicker();
+    ensureUi();
+    picker.active = true;
+    picker.mode = mode === 'target' || mode === 'click' ? mode : 'source';
+    picker.selected = null;
+    raiseUi();
+    showHint();
+    window.addEventListener('mousemove', onPickMove, true);
+    window.addEventListener('mouseout', onPickLeave, true);
+    window.addEventListener('click', onPickClick, true);
+    window.addEventListener('keydown', onPickKey, true);
+    window.addEventListener('scroll', onPickScroll, true);
+    for (const t of BLOCKED) window.addEventListener(t, onPickBlock, true);
+  }
+
+  function stopPicker() {
+    if (!picker.active) return;
+    picker.active = false;
+    picker.selected = null;
+    picker.hovered = null;
+    picker.shown = null;
+    window.removeEventListener('mousemove', onPickMove, true);
+    window.removeEventListener('mouseout', onPickLeave, true);
+    window.removeEventListener('click', onPickClick, true);
+    window.removeEventListener('keydown', onPickKey, true);
+    window.removeEventListener('scroll', onPickScroll, true);
+    for (const t of BLOCKED) window.removeEventListener(t, onPickBlock, true);
+    if (ui.root) {
+      $('.hint').style.display = 'none';
+      $('.panel').hidden = true;
+      $('.box').classList.remove('picked', 'other');
+      placeBox(null);
+    }
+  }
+
+  // While "Pick option" is on: the radio option under the mouse (clicking its label counts too).
+  function radioFromEvent(e) {
+    let el = e.composedPath()[0];
+    if (!(el instanceof Element)) return null;
+    el = elementAt(e.clientX, e.clientY, el) || el;
+    const direct = el.closest(RADIO);
+    if (direct) return direct;
+    const label = el.closest('label');
+    if (label && label.control && label.control.matches(RADIO)) return label.control;
+    const wrap = el.closest('.x-form-type-radio, .x-form-cb-wrap, label, li, td');
+    return wrap ? wrap.querySelector(RADIO) : null;
+  }
+
+  function onPickMove(e) {
+    if (picker.selected && picker.subPick && !isOurs(e)) {
+      const opt = radioFromEvent(e);
+      placeBox(opt ? (opt.closest('.x-form-type-radio') || opt) : null, 'other');
+      return;
+    }
+    if (picker.selected || isOurs(e)) return;
+    const el = pickTargetFromEvent(e);
+    if (el === picker.hovered) return;
+    picker.hovered = el;
+    placeBox(el);
+  }
+
+  // The mouse left this frame (e.g. moved into an iframe): drop this frame's highlight.
+  function onPickLeave(e) {
+    if (picker.selected || e.relatedTarget) return;
+    picker.hovered = null;
+    placeBox(null);
+  }
+
+  function onPickScroll() {
+    if (picker.selected) placeBox(picker.shown || picker.selected, picker.shown && picker.shown !== picker.selected ? 'other' : null);
+    else placeBox(picker.hovered);
+  }
+
+  function onPickBlock(e) {
+    if (isOurs(e)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+
+  function onPickClick(e) {
+    if (isOurs(e)) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    if (picker.selected && picker.subPick) { pickOption(e); return; }
+    if (picker.selected) return; // panel is open; ignore clicks on the page
+    const el = pickTargetFromEvent(e);
+    if (el) openPanel(el);
+  }
+
+  // "Pick option": fill the rule from a clicked radio option (its question, or else one of the
+  // group's options to name the group, plus the clicked option as the one that must be selected).
+  function pickOption(e) {
+    const opt = radioFromEvent(e);
+    picker.subPick = false;
+    $('.pick-option').textContent = 'Pick option';
+    if (!opt) {
+      $('.when-state').textContent = 'That is not a radio option; try clicking the option or its text.';
+      $('.when-state').className = 'when-state help bad';
+      placeBox(picker.selected);
+      return;
+    }
+    const group = groupOf(opt);
+    const question = questionBefore(group);
+    const optionNames = group.map(optionLabel).filter(Boolean);
+    // Without a question, name the group by its longest option (the most distinctive one).
+    $('.when-q').value = question || optionNames.slice().sort((a, b) => b.length - a.length)[0] || '';
+    $('.when-sel').value = optionLabel(opt);
+    placeBox(picker.selected);
+    onWhenEdited();
+  }
+
+  // The panel's rule, as saved: a question unless the text is one of the group's options.
+  function panelWhen() {
+    const text = $('.when-q').value.trim();
+    const selected = $('.when-sel').value.trim();
+    if (!text && !selected) return null;
+    const isOption = Array.from(document.querySelectorAll(RADIO)).some((o) => normLabel(optionLabel(o)) === normLabel(text));
+    return Lib.cleanWhen(isOption ? { group: text, selected } : { question: text, selected });
+  }
+
+  function onWhenEdited() {
+    const state = $('.when-state');
+    const w = panelWhen();
+    if (!w) {
+      state.textContent = 'No rule: this is the default for the field.';
+      state.className = 'when-state help';
+    } else {
+      const group = findGroup(w);
+      if (!group) {
+        state.textContent = w.question ? 'No radio group found after this question.' : 'No radio group has this option.';
+        state.className = 'when-state help bad';
+      } else if (!w.selected || !optionIn(group, w.selected)) {
+        state.textContent = `Options: ${group.map(optionLabel).join(', ')}.`;
+        state.className = 'when-state help bad';
+      } else {
+        const sel = selectedIn(group);
+        state.textContent = `Found. Selected now: ${sel ? optionLabel(sel) : 'nothing'}.`;
+        state.className = 'when-state help good';
+      }
+    }
+    if (picker.mode === 'target' && $('.fill').value === '') setupValueControls();
+    else updateNote();
+  }
+
+  function onPickKey(e) {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      stopPicker();
+      broadcastPickerStop(false);
+    }
+  }
+
+  function openPanel(el) {
+    // This frame got the click: the pickers in the other frames (and the top banner) stop.
+    broadcastPickerStop(true);
+    raiseUi();
+    const isSource = picker.mode === 'source';
+    const isClick = picker.mode === 'click';
+    $('.hint').style.display = 'none';
+    $('.title').textContent = isSource ? 'Capture this value as a source' : isClick ? 'Click this for me when it appears' : 'Fill this field';
+    $('.preview').previousElementSibling.textContent = isSource ? 'Current value' : isClick ? 'Its text' : 'Current value of the field';
+    for (const n of ui.root.querySelectorAll('.for-source')) n.hidden = !isSource;
+    for (const n of ui.root.querySelectorAll('.for-target')) n.hidden = picker.mode !== 'target';
+    for (const n of ui.root.querySelectorAll('.for-click')) n.hidden = !isClick;
+    for (const n of ui.root.querySelectorAll('.for-label')) n.hidden = isClick;
+    for (const n of ui.root.querySelectorAll('.for-rule')) n.hidden = isSource;
+    $('.for-selector').hidden = false;
+    $('.when-help').textContent = (isClick ? '(optional; empty = always.' : '(optional; empty = the default rule.')
+      + ' Checkboxes, sources, fields, page text and several conditions: Options page)';
+
+    $('.name').value = '';
+    $('.value').value = '';
+    $('.when-q').value = '';
+    $('.when-sel').value = '';
+    $('.when-state').textContent = '';
+    picker.subPick = false;
+    $('.pick-option').textContent = 'Pick option';
+    $('.url').value = location.host;
+    $('.err').textContent = '';
+    $('.panel').hidden = false;
+    selectElement(el);
+    (isSource ? $('.name') : isClick ? $('.ck-kind') : $('.fill')).focus();
+  }
+
+  function selectElement(el) {
+    picker.selected = el;
+    $('.box').classList.add('picked');
+    $('.selector').value = buildSelector(el);
+    if (picker.mode === 'click') {
+      setClickPanel(detectClick(el));
+      return;
+    }
+    const guess = picker.mode === 'source' ? labelBefore(el) : labelOfField(el);
+    $('.label').value = guess ? tidyLabel(guess) : '';
+    if (picker.mode === 'target') setupValueControls();
+    updateLookup();
+  }
+
+  const KEEP = '__keep__';
+  const CUSTOM = '__custom__';
+
+  // An existing target for this label: one saved with exactly this page pattern, otherwise one
+  // whose page pattern matches the current page.
+  function findExistingTarget(label, url) {
+    if (!label) return null;
+    const rule = ui.root ? Lib.whenKey(panelWhen()) : '';
+    const same = (t) => t && t.label && normLabel(t.label) === normLabel(label) && Lib.whenKey(t.when) === rule;
+    return mapping.targets.find((t) => same(t) && (t.url || '') === url)
+      || mapping.targets.find((t) => same(t) && urlMatches(t.url))
+      || null;
+  }
+
+  // Fills the "Fill with" / "Backup" dropdowns and pre-selects the current choice when this
+  // field already has a target.
+  function setupValueControls() {
+    const names = Object.keys(mapping.sources);
+    const fill = $('.fill');
+    const backup = $('.backup');
+    const existing = findExistingTarget($('.label').value.trim(), $('.url').value.trim());
+    const parsed = existing ? Lib.parseSimpleValue(existing.value) : { fill: '', backup: '' };
+    // Keep the existing target's page pattern so saving updates it instead of adding a second one.
+    if (existing) $('.url').value = existing.url || '';
+
+    const add = (sel, value, text) => {
+      const o = document.createElement('option');
+      o.value = value;
+      o.textContent = text;
+      sel.appendChild(o);
+    };
+    const ensure = (sel, name) => {
+      if (name && !Array.from(sel.options).some((o) => o.value === name)) add(sel, name, `${name} (not defined yet)`);
+    };
+
+    fill.textContent = '';
+    backup.textContent = '';
+    add(fill, '', names.length ? '— choose a source —' : '— no sources yet —');
+    if (!parsed) add(fill, KEEP, 'Keep current value (complex; edit in Options)');
+    for (const n of names) add(fill, n, n);
+    add(fill, CUSTOM, 'Combine / custom…');
+    add(backup, '', '— none —');
+    for (const n of names) add(backup, n, n);
+
+    $('.value').value = '';
+    if (!parsed) {
+      fill.value = KEEP;
+      backup.value = '';
+    } else {
+      if (parsed.custom !== undefined) {
+        fill.value = CUSTOM;
+        $('.value').value = parsed.custom;
+      } else {
+        ensure(fill, parsed.fill);
+        fill.value = parsed.fill;
+      }
+      ensure(backup, parsed.backup);
+      backup.value = parsed.backup || '';
+    }
+    onFillChanged();
+  }
+
+  function onFillChanged() {
+    const v = $('.fill').value;
+    $('.custom-row').hidden = picker.mode !== 'target' || v !== CUSTOM;
+    $('.backup').disabled = v === KEEP;
+    updateNote();
+  }
+
+  // Re-runs the lookup with the label (or the selector, when there is no label) and shows whether
+  // it finds the element that was clicked.
+  function updateLookup() {
+    if (picker.mode === 'click') { updateClickLookup(); return; }
+    const isSource = picker.mode === 'source';
+    const label = $('.label').value.trim();
+    const sel = $('.selector').value.trim();
+    const lookup = $('.lookup');
+    $('.for-selector').classList.toggle('dim', !!label);
+
+    let found = null;
+    let how = '';
+    if (label) {
+      found = isSource ? findSourceByLabel(label) : findTargetByLabel(label);
+      how = 'label';
+    } else if (sel) {
+      const all = safeQueryAll(sel);
+      if (!all) { lookup.textContent = 'The selector is not valid CSS.'; lookup.className = 'lookup bad'; }
+      found = all && all[0] ? all[0] : null;
+      how = 'selector';
+    }
+
+    if (!label && !sel) {
+      lookup.textContent = 'Enter label text (or a selector).';
+      lookup.className = 'lookup bad';
+    } else if (!found) {
+      if (how === 'label' || safeQueryAll(sel)) {
+        lookup.textContent = how === 'label'
+          ? `No visible ${isSource ? 'value' : 'field'} found for this label.`
+          : 'The selector matches nothing.';
+        lookup.className = 'lookup bad';
+      }
+    } else if (found === picker.selected || (lineLabels.has(found) && found.contains(picker.selected))) {
+      lookup.textContent = `The ${how} finds this element.`;
+      lookup.className = 'lookup good';
+    } else {
+      lookup.textContent = `The ${how} finds a different element (shown in orange).`;
+      lookup.className = 'lookup warn';
+    }
+
+    picker.shown = found || picker.selected;
+    const sameLine = found && lineLabels.has(found) && found.contains(picker.selected);
+    placeBox(picker.shown, found && found !== picker.selected && !sameLine ? 'other' : null);
+    $('.box').classList.add('picked');
+    const shownEl = found || picker.selected;
+    $('.preview').textContent = shownEl ? (sourceText(shownEl) || '(empty)') : '';
+    updateNote();
+  }
+
+  // Click mode: does the row as entered find the element that was picked?
+  function updateClickLookup() {
+    const lookup = $('.lookup');
+    const row = panelClick();
+    const kind = Lib.clickKind(row);
+    const missing = kind === 'option' ? !(row.question || row.group) || !row.option
+      : !(row.button || row.checkbox || row.text || row.selector);
+    let found = null;
+    if (missing) {
+      lookup.textContent = 'Fill in what to find.';
+      lookup.className = 'lookup bad';
+    } else {
+      found = findClickElement(row);
+      if (!found) {
+        lookup.textContent = 'Nothing visible on the page matches this.';
+        lookup.className = 'lookup bad';
+      } else if (sameClickTarget(found, picker.selected)) {
+        lookup.textContent = 'This finds the element you clicked.';
+        lookup.className = 'lookup good';
+      } else {
+        lookup.textContent = 'This finds a different element (shown in orange); make the text more specific.';
+        lookup.className = 'lookup warn';
+      }
+    }
+    const shown = found || picker.selected;
+    picker.shown = shown;
+    placeBox(shown && shown.closest('.x-form-type-radio, .x-form-type-checkbox') || shown, found && !sameClickTarget(found, picker.selected) ? 'other' : null);
+    $('.box').classList.add('picked');
+    const textEl = shown && (shown.matches(RADIO) || shown.matches(CHECKBOXES)) ? null : shown;
+    $('.preview').textContent = textEl ? (readText(textEl) || '(no text)') : (shown ? optionLabel(shown) : '');
+    if (kind === 'checkbox' && shown) $('.preview').textContent += isSelected(shown) ? '  (ticked now)' : '  (not ticked now)';
+    updateNote();
+  }
+
+  function updateNote() {
+    let note = '';
+    if (picker.mode === 'click') {
+      const row = panelClick();
+      const n = Lib.normLabel;
+      const same = mapping.clicks.find((c) => (c.url || '') === row.url && Lib.clickKind(c) === Lib.clickKind(row)
+        && n(Lib.describeClick(c)) === n(Lib.describeClick(row)));
+      if (same) note = 'This is already in the list; saving updates it.';
+      if (Lib.clickKind(row) === 'button' && !row.onlyIfText) {
+        note += (note ? ' ' : '') + 'Tip: if clicking it reloads the page, set "Only if its text contains" so it isn\'t clicked again and again.';
+      }
+    } else if (picker.mode === 'source') {
+      const name = $('.name').value.trim();
+      if (name && mapping.sources[name]) note = `"${name}" already exists; saving replaces it.`;
+    } else {
+      const existing = findExistingTarget($('.label').value.trim(), $('.url').value.trim());
+      const fill = $('.fill').value;
+      const used = fill === CUSTOM ? Lib.templateNames($('.value').value) : (fill && fill !== KEEP ? [fill] : []);
+      if ($('.backup').value && fill !== KEEP) used.push($('.backup').value);
+      const unknown = [...new Set(used)].filter((n) => !mapping.sources[n]);
+      if (existing) note = panelWhen()
+        ? 'This field already has a rule for this option; saving updates it (transforms are kept).'
+        : 'This field already has a default target; saving updates it (transforms are kept).';
+      if (unknown.length) note += (note ? ' ' : '') + `No source named ${unknown.map((n) => `"${n}"`).join(', ')} yet.`;
+    }
+    $('.note').textContent = note;
+  }
+
+  async function saveClickPick() {
+    const err = $('.err');
+    const row = panelClick();
+    const kind = Lib.clickKind(row);
+    if (kind === 'option' ? !(row.question || row.group) || !row.option : !(row.button || row.checkbox || row.text || row.selector)) {
+      err.textContent = 'Fill in what to find.';
+      return;
+    }
+    if (!findClickElement(row)) { err.textContent = 'Nothing visible on the page matches this.'; return; }
+    if (row.when && !row.when.selected) { err.textContent = 'Enter the option that must be selected (or Clear the rule).'; return; }
+    err.textContent = '';
+    const r = await send({ type: 'upsertClick', click: row });
+    if (!r.ok) { err.textContent = r.error; return; }
+    stopPicker();
+    applyMapping(r.result);
+    toast(`Will click ${Lib.describeClick(row)} when it appears (while auto-fill is on)`);
+  }
+
+  async function savePick() {
+    if (picker.mode === 'click') { saveClickPick(); return; }
+    const isSource = picker.mode === 'source';
+    const label = tidyLabel($('.label').value);
+    const selector = $('.selector').value.trim();
+    const url = $('.url').value.trim();
+    const err = $('.err');
+
+    const located = label
+      ? (isSource ? findSourceByLabel(label) : findTargetByLabel(label))
+      : (selector ? safeQuery(selector) : null);
+    if (!label && !selector) { err.textContent = 'Enter label text or a selector.'; return; }
+    if (!located) { err.textContent = `The ${label ? 'label' : 'selector'} finds nothing on this page.`; return; }
+
+    const place = label ? { url, label } : { url, selector };
+    let msg;
+    if (isSource) {
+      const name = $('.name').value.trim();
+      if (!name) { err.textContent = 'Give the source a name.'; $('.name').focus(); return; }
+      if (/[{}]/.test(name)) { err.textContent = 'The name cannot contain { or }.'; return; }
+      msg = { type: 'upsertSource', name, source: place };
+    } else {
+      const fill = $('.fill').value;
+      const target = { ...place };
+      if (fill !== KEEP) {
+        if (!fill) { err.textContent = 'Choose a source to fill this field with.'; $('.fill').focus(); return; }
+        const custom = fill === CUSTOM ? $('.value').value.trim() : null;
+        if (fill === CUSTOM && !custom) { err.textContent = 'Enter the template, e.g. {patientFirst} {patientLast}.'; $('.value').focus(); return; }
+        target.value = Lib.buildSimpleValue({ fill: fill === CUSTOM ? '' : fill, custom, backup: $('.backup').value });
+      }
+      const when = panelWhen();
+      if (when) {
+        if (!when.selected) { err.textContent = 'Enter the option that must be selected (or Clear the rule).'; return; }
+        target.when = when;
+      }
+      msg = { type: 'upsertTarget', target };
+    }
+
+    err.textContent = '';
+    const r = await send(msg);
+    if (!r.ok) { err.textContent = r.error; return; }
+
+    stopPicker();
+    applyMapping(r.result);
+    if (isSource) {
+      delete lastSent[msg.name];
+      scheduleCapture();
+      toast(`Capturing "${msg.name}"`);
+    } else {
+      const fr = await runFill({ force: true, fetch: true });
+      const name = targetName(msg.target);
+      toast(fr.filled.includes(name) ? `Filled "${name}"` : `"${name}" will fill once its data is captured`);
+    }
+  }
+
+  // ---------------------------------------------------------------- messages from popup / background
+
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (!msg || dead) return false;
+    switch (msg.type) {
+      case 'ping':
+        sendResponse({ ok: true });
+        return false;
+      case 'startPicker':
+        refreshMapping(true).finally(() => startPicker(msg.mode));
+        sendResponse({ ok: true });
+        return false;
+      case 'fillNow':
+        runFill({ force: true, fetch: true }).then((result) => sendResponse({ ok: true, result }));
+        return true;
+      case 'status':
+        refreshMapping(true)
+          .then((r) => pageStatus().then((result) => sendResponse({ ok: true, result, mappingError: r.ok ? null : r.error })));
+        return true;
+      case 'mappingChanged':
+        if (msg.mapping) applyMapping(msg.mapping);
+        return false;
+      case 'pickerStop':
+        if (msg.except !== FRAME_TOKEN) stopPicker();
+        return false;
+      case 'toast':                       // the result of a shortcut, from the background worker
+        if (IS_TOP) toast(msg.text, !!msg.bad);
+        return false;
+      default:
+        return false;
+    }
+  });
+
+  // ---------------------------------------------------------------- shortcuts
+
+  // Page shortcuts (Options -> Shortcuts): work in every frame where FieldBridge runs. The key press
+  // is kept from the page, and the background worker does the action for the whole tab.
+  document.addEventListener('keydown', (e) => {
+    if (dead || e.repeat) return;
+    const map = settings.shortcuts;
+    if (!map || typeof map !== 'object') return;
+    const combo = Lib.keyCombo(e);
+    if (!combo) return;
+    const action = Object.keys(map).find((a) => map[a] === combo);
+    if (!action) return;
+    e.preventDefault();
+    e.stopPropagation();
+    send({ type: 'shortcut', action });
+  }, true);
+
+  // ---------------------------------------------------------------- start
+
+  async function init() {
+    try {
+      settings = { ...DEFAULTS, ...(await chrome.storage.local.get(Object.keys(DEFAULTS))) };
+    } catch { /* keep defaults */ }
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'local' || dead) return;
+      let changed = false;
+      for (const key of Object.keys(DEFAULTS)) {
+        if (changes[key]) { settings[key] = changes[key].newValue; changed = true; }
+      }
+      if (!changed) return;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } // restart with the new interval
+      updateActivity();
+    });
+
+    await refreshMapping();
+
+    // Single-page apps change the URL without reloading.
+    setInterval(() => {
+      if (dead) return;
+      if (location.href !== lastHref) {
+        lastHref = location.href;
+        updateActivity();
+      }
+    }, 1000);
+
+    // Pick up mapping edits made from the other browser.
+    setInterval(() => { if (!dead) refreshMapping(); }, 15000);
+  }
+
+  init();
+})();

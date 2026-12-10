@@ -1,0 +1,291 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>FieldBridge options</title>
+  <link rel="stylesheet" href="ui.css">
+  <style>
+    body { margin: 0; padding: 24px clamp(16px, 2vw, 32px) 48px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .sub { color: var(--muted); margin: 0 0 20px; }
+    section { border: 1px solid var(--line); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+    h2 { font-size: 15px; margin: 0 0 10px; }
+    .grid { display: grid; grid-template-columns: 140px 1fr; gap: 8px 12px; align-items: center; }
+    .grid input[type=text] { width: 100%; box-sizing: border-box; }
+    .grid input[type=number] { width: 90px; }
+    .row { display: flex; gap: 8px; align-items: center; margin-top: 10px; flex-wrap: wrap; }
+    .status { font-size: 12px; }
+    textarea { width: 100%; box-sizing: border-box; min-height: 320px; resize: vertical; }
+    #data { min-height: 220px; }
+    details { margin-top: 10px; }
+    summary { cursor: pointer; color: var(--accent); }
+    pre { background: var(--field); border: 1px solid var(--line); border-radius: 6px; padding: 10px; overflow: auto; font-size: 12px; }
+    .help { color: var(--muted); font-size: 12px; }
+    .table-wrap { overflow-x: auto; }
+    .map-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .map-table th { text-align: left; font-weight: 600; color: var(--muted); font-size: 12px; padding: 6px; border-bottom: 1px solid var(--line); }
+    .map-table td { padding: 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    .map-table input[type=text], .map-table select { width: 100%; box-sizing: border-box; min-width: 120px; }
+    .map-table select { font: inherit; background: var(--field); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; }
+    .map-table .custom { margin-top: 4px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
+    .map-table .complex code { font-size: 12px; word-break: break-all; }
+    .map-table .empty { color: var(--muted); padding: 12px 6px; }
+    .map-table td.actions, .map-table td.narrow { width: 1%; white-space: nowrap; }
+    .map-table td.center { text-align: center; }
+    .map-table .used { color: var(--muted); font-size: 12px; }
+
+    .map-table td.when { min-width: 170px; }
+    .map-table td.when select, .map-table td.when input { margin-bottom: 3px; }
+    .map-table .when-eq { font-size: 11px; color: var(--muted); }
+    .map-table td.actions button { margin-bottom: 3px; }
+
+    /* transform editor */
+    .map-table td.tx { white-space: nowrap; }
+    .tx-btn { max-width: 220px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
+    .tx-btn.open { border-color: var(--accent); color: var(--accent); }
+    .map-table tr.tx-row > td { background: var(--bg); }
+    .tx-editor { background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+    .tx-editor h3 { font-size: 13px; margin: 0 0 4px; }
+    .tx-step { display: flex; flex-wrap: wrap; gap: 6px; align-items: flex-end; padding: 8px 0; border-bottom: 1px dashed var(--line); }
+    .tx-num { color: var(--muted); align-self: center; min-width: 18px; }
+    .map-table .tx-step select, .map-table .tx-add select { width: auto; min-width: 150px; }
+    .tx-field { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--muted); }
+    .map-table .tx-field input { width: 160px; min-width: 120px; }
+    .map-table .tx-field input.small { width: 80px; min-width: 80px; }
+    .map-table input.invalid { border-color: var(--bad); }
+    .tx-tools { margin-left: auto; display: flex; gap: 4px; }
+    .tx-tools button { padding: 4px 8px; }
+    .tx-map { display: flex; flex-direction: column; gap: 4px; }
+    .tx-pair { display: flex; gap: 4px; align-items: center; }
+    .map-table .tx-pair input { width: 130px; min-width: 90px; }
+    .tx-pair button { padding: 3px 7px; }
+    .tx-add { margin-top: 8px; }
+    .tx-test { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+    .map-table .tx-test input { width: 220px; min-width: 140px; }
+    .tx-out { padding: 6px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); min-width: 140px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; white-space: pre-wrap; }
+    .tx-out.empty { color: var(--muted); }
+    .tx-step-wrap { border-bottom: 1px dashed var(--line); }
+    .tx-step-wrap > .tx-step { border-bottom: 0; }
+    .tx-if { margin: 0 0 8px 24px; display: flex; flex-direction: column; gap: 6px; }
+    .tx-if-test { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .map-table .tx-if-test select { width: auto; min-width: 120px; }
+    .map-table .tx-if-test input[type=text] { width: 180px; min-width: 120px; }
+    .tx-not { display: flex; gap: 3px; align-items: center; font-size: 12px; color: var(--muted); }
+    .tx-branch { border-left: 3px solid var(--line); padding: 2px 0 4px 10px; }
+    .tx-steps.nested .tx-step { padding: 5px 0; }
+    .tx-list { margin-top: 10px; font-size: 12px; }
+    .tx-list summary { cursor: pointer; color: var(--muted); }
+    .tx-list .tx-field { margin-top: 6px; }
+    .map-table .tx-list textarea { width: 320px; max-width: 100%; font: 12px Consolas, "Cascadia Mono", monospace; }
+    .map-table .tx-list input { width: 320px; max-width: 100%; }
+
+    /* rule editor: nested groups */
+    .rule-words { margin: 8px 0; padding: 6px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); font-size: 12px; }
+    .rule-group { border-left: 3px solid var(--accent); padding: 4px 0 4px 10px; margin: 6px 0 6px 6px; }
+    .rule-group .rule-group { border-left-color: #9b6cf0; }
+    .rule-group .rule-group .rule-group { border-left-color: #e08a1e; }
+    .rule-group .rule-group .rule-group .rule-group { border-left-color: var(--ok); }
+    .rule-group.root { border-left: 0; padding-left: 0; margin-left: 0; }
+    .rule-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .map-table .rule-head select, .map-table .rule-add { width: auto; min-width: 200px; font-weight: 600; }
+    .map-table .rule-add { font-weight: normal; }
+    .map-table td.source-find { min-width: 200px; }
+    .map-table td.source-find > * { margin-bottom: 3px; }
+    .map-table td.source-find .tick { display: flex; gap: 4px; align-items: center; font-size: 12px; color: var(--muted); white-space: nowrap; }
+    .map-table .tx-field textarea { width: 200px; min-height: 0; font-size: 12px; }
+    .map-table td.nowrap { white-space: nowrap; }
+    .key-box { min-width: 200px; text-align: left; font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
+    .key-box.recording { border-color: var(--accent); color: var(--accent); }
+    .map-table td.stored { min-width: 190px; }
+    .map-table td.stored > * { vertical-align: middle; }
+    .map-table td.stored input { width: calc(100% - 64px); min-width: 110px; margin-right: 4px; }
+    .map-table td.stored button { padding: 5px 8px; }
+    .map-table .otherwise { margin-top: 4px; display: flex; flex-direction: column; gap: 3px; }
+    .map-table .otherwise select, .map-table .otherwise input { width: 100%; min-width: 0; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>FieldBridge</h1>
+  <p class="sub">These settings are per browser. The mapping and the data live on the server, so every browser on this PC shares them.</p>
+
+  <section>
+    <h2>Server</h2>
+    <div class="grid">
+      <label for="serverUrl">Server URL</label>
+      <input type="text" id="serverUrl" placeholder="http://localhost:8765">
+      <label for="pollSeconds">Auto-fill every</label>
+      <div><input type="number" id="pollSeconds" min="1" max="60" step="1"> seconds</div>
+    </div>
+    <div class="row">
+      <button id="saveSettings" class="primary">Save settings</button>
+      <button id="testServer">Test connection</button>
+      <span id="settingsStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Shortcuts</h2>
+    <p class="help"><b>Page shortcut</b>: click its box and press the keys, e.g. Ctrl+Shift+F (it needs Ctrl, Alt or a function key, so it never gets in the way of typing; ✕ removes it). It works on every page FieldBridge runs on, inside iframes too, and the page doesn't see the key press. A result such as "Fill now: filled 3." shows briefly on the page.
+      <b>Chrome shortcut</b>: Chrome's own, which also work while the address bar or another part of Chrome has the focus, and can open the popup itself. Only you can set those, on Chrome's shortcut page: click <b>Change Chrome shortcuts…</b>; this table shows them when you come back. Use one kind or the other for an action, not the same keys for both.</p>
+    <div class="table-wrap">
+      <table id="shortcuts" class="map-table">
+        <thead><tr><th>Action</th><th>Page shortcut</th><th>Chrome shortcut</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button id="chromeShortcuts">Change Chrome shortcuts…</button>
+      <span id="shortcutsStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Sources</h2>
+    <p class="help">Values captured from the source app. The <b>name</b> is what targets choose in "Fill with"; <b>Captures</b> is what it reads: the text after a <b>label</b> on the page, the <b>selected option of a radio group</b> (e.g. "No"), or whether a <b>checkbox</b> is ticked ("ticked" / "unticked"). Radio and checkbox sources let a rule in the other browser depend on them, e.g. the source isPatient equals No. <b>Only when</b> captures the value only while its rule is true on the source page. Under it you choose what happens while the rule is false: <b>keep</b> the last captured value, <b>clear</b> it, or <b>set</b> it to a text of your own. Renaming a source also updates the targets and rules that use it. Changes save immediately.</p>
+    <div class="table-wrap">
+      <table id="sources" class="map-table">
+        <thead><tr><th>Name</th><th title="Text after a label, the selected option of a radio group, or whether a checkbox is ticked">Captures</th><th>Page</th><th title="Also send empty text (normally skipped so a loading state doesn't wipe the stored value)">Send empty</th><th title="Capture only while this rule is true on the source page">Only when</th><th title="What is stored for this source right now. Type to change it; Clear forgets it.">Stored value</th><th>Used by</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button id="addSource">Add source</button>
+      <span id="sourcesStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Targets</h2>
+    <p class="help">Fields to fill in the target app, found by their label text. Pick which source fills each one, and an optional backup used when that source has no data yet. Changes save immediately, together with any edits in the JSON box below. Combined values and transforms are edited in the JSON.</p>
+    <div class="table-wrap">
+      <table id="targets" class="map-table">
+        <thead><tr><th>Field label</th><th>Page</th><th>Fill with</th><th>Backup</th><th>Only when</th><th>Transform</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button id="addTarget">Add target</button>
+      <span id="targetsStatus" class="status"></span>
+    </div>
+    <p class="help"><b>Only when</b>: click it to set conditions for a row: a radio option selected (e.g. "Are you the patient?" = No), a checkbox ticked, a source or field with text, a certain value or a regex match, some text shown on the page, the page address, an element shown, or a shared rule. Each group of conditions is <b>All of these</b>, <b>Any one of these</b> or <b>None of these</b>; add a group inside a group to mix them, like brackets: (A or B) and (C or (D and E)). Use <b>+ Rule</b> to give the same field another row with other conditions. The first row whose rule is true is used; a row without conditions is the default. When the situation changes, the field is filled again, and a field no rule applies to is cleared (only if it still holds what FieldBridge put there). For a radio group without a question, choose "Group with option" and write one of its options, e.g. "Not Patient Related".</p>
+  </section>
+
+  <section>
+    <h2>Click when it appears</h2>
+    <p class="help">Things FieldBridge clicks for you, each once when it appears, while auto-fill is on. After that it is left to you (untick a box and it stays unticked); a new case builds new elements, so it happens again.
+      <b>Button</b>: found by the start of its text. <b>Checkbox</b>: by its label, clicked only if not already ticked (or unticked). <b>Radio option</b>: selected only if nothing in its group is (this is how "Yes" is pre-selected). <b>Text</b>: any element showing exactly that text, such as a tab or link. <b>Selector</b>: a CSS selector, as a last resort.
+      <b>Only if its text contains</b> stops repeats, e.g. click "Check Account Alerts" only while it shows ✗. <b>Only when</b> takes the same conditions as targets, e.g. only when the source customerName has text.
+      <b>Delay</b>: seconds to wait after it appears before clicking (e.g. 1.5); if it is gone by then, it isn't clicked.</p>
+    <div class="table-wrap">
+      <table id="clicks" class="map-table">
+        <thead><tr><th>Kind</th><th>Find</th><th>Only if its text contains</th><th>Only when</th><th>Delay (s)</th><th>Page</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button id="addClick">Add click</button>
+      <span id="clicksStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Formats</h2>
+    <p class="help">Named lists of steps you set up once and use in any field: in a field's Transform, add the step "Use a format". Example: a format "name" with Trim + Title Case, used by every name field. Renaming a format updates the places that use it.</p>
+    <div class="table-wrap">
+      <table id="formats" class="map-table">
+        <thead><tr><th>Name</th><th>Steps</th><th>Used in</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button id="addFormat">Add format</button>
+      <span id="formatsStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Shared rules</h2>
+    <p class="help">Rules with a name, set up once and used by any target, click or source: in its Only when, add the condition <b>Shared rule</b> and pick the name. Change it here and every row that uses it follows. You can also turn a row's rule into one with <b>Save as a shared rule…</b> in its editor. Renaming a shared rule updates the places that use it; a removed one counts as false.</p>
+    <div class="table-wrap">
+      <table id="rules" class="map-table">
+        <thead><tr><th>Name</th><th>Rule</th><th>Used in</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="row">
+      <button id="addSharedRule">Add shared rule</button>
+      <span id="rulesStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Mapping (mapping.json)</h2>
+    <p class="help"><b>Sources</b> are named values captured from the source app (stored raw in data.json). <b>Targets</b> are fields to fill: each is found by its label and gets a value built from a template of source names, with transforms applied at fill time. The picker can add entries; templates with fallbacks and transforms are edited here.</p>
+    <textarea id="mapping" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="saveMapping" class="primary">Save mapping</button>
+      <button id="reloadMapping">Reload</button>
+      <button id="formatMapping">Format</button>
+      <span id="mappingStatus" class="status"></span>
+    </div>
+    <details>
+      <summary>Mapping format</summary>
+<pre>{
+  "sources": {
+    "patientFirst": { "url": "source-app.example.com", "label": "Patient Name" },
+    "patientLast":  { "url": "source-app.example.com", "label": "Last Name" },
+    "callerName":   { "url": "source-app.example.com", "label": "Caller" },
+    "dob":          { "url": "source-app.example.com", "label": "DOB" },
+    "orderNo":      { "url": "source-app.example.com", "selector": "#header > h3" }
+  },
+  "targets": [
+    { "url": "patientsync.example.com", "label": "First and Last Name",
+      "value": ["{patientFirst} {patientLast}", "{callerName}"],   // first complete one wins
+      "transform": ["trim", "title"] },
+    { "url": "patientsync.example.com", "label": "Date of Birth", "value": "{dob}",
+      "transform": [{ "date": { "from": "MM/DD/YYYY", "to": "DD.MM.YYYY" } }] }
+  ]
+}
+
+label        matched without case, spaces or punctuation: "First and Last Name:" = "firstandlastname".
+             Targets: the field the label belongs to. Sources: the element right after the label text.
+             The first visible match is used; "occurrence": 2 takes the second.
+selector     CSS selector, used only when there is no label.
+value        template: {sourceName} inserts a captured value; other text is kept as is.
+             A list = fallbacks: the first template whose sources all have data is used.
+allowEmpty   (source) also send empty text; by default empty text is skipped.
+
+Transforms (applied in order when filling; data.json keeps the raw value):
+  "trim"  "upper"  "lower"  "title"  "digits"
+  { "extract": "#(\\d+)" }                         regex; group 1 (or the whole match)
+  { "replace": ["pattern", "replacement", "g"] }   regex replace
+  { "split": [" ", 0] }                            part by index; -1 = last
+  { "date": { "from": "MM/DD/YYYY", "to": "DD.MM.YYYY" } }   tokens YYYY YY MMMM MMM MM M DD D HH H mm ss
+  { "map": { "M": "Male", "F": "Female" } }        translate values
+  { "default": "text" }  { "prefix": "text" }  { "suffix": "text" }
+
+URL patterns:
+  "app.example.com"               that host, any path
+  "localhost:3000/orders"         host + path prefix
+  "app.example.com/orders/*/edit" * matches anything
+  "https://app.example.com/x?y=*" full URL (anything containing ://)
+  "" or "*"                       any page</pre>
+      <p class="help">The comments above are only for explanation; JSON itself can't contain them. Rules ("when"), clicks, formats, "Text between" and every other step are explained with examples in the <b>_guide</b> at the top of the JSON.</p>
+    </details>
+  </section>
+
+  <section>
+    <h2>Stored data (data.json)</h2>
+    <p class="help">Everything captured so far. To change or clear one value, use <b>Stored value</b> in the Sources table above, or <b>Stored values</b> in the popup.</p>
+    <textarea id="data" readonly spellcheck="false"></textarea>
+    <div class="row">
+      <button id="refreshData">Refresh</button>
+      <button id="clearData" class="danger">Clear all data</button>
+      <span id="dataStatus" class="status"></span>
+    </div>
+  </section>
+
+  <script src="mapping.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

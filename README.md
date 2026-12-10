@@ -1,0 +1,324 @@
+# FieldBridge
+
+Copies text from elements on one web app into fields on another, through a small local
+PowerShell server. Everything runs on one PC. To use it on several PCs, copy this whole folder to
+each one; the PCs never talk to each other.
+
+```
+Browser A (e.g. Chrome)                 server\FieldBridgeServer.ps1             Browser B (e.g. Opera)
+  source elements change  ──POST /data──▶  data\data.json     ──GET /data──▶  fills target fields
+  picker saves a field    ──POST /mapping▶ data\mapping.json  ◀─GET /mapping─ picker saves a field
+```
+
+## Setup (per PC)
+
+1. **Start the server**: double-click `server\Start-Server.bat` and leave the window open.
+   It listens on `http://localhost:8765/`, needs no admin rights, and creates `server\data\`.
+   To use another port, run `Start-Server.bat -Port 9000` and set the same URL in the extension options.
+2. **Install the extension in each browser** (it's the same `extension` folder for every browser):
+   - Chrome: open `chrome://extensions`, turn on **Developer mode**, click **Load unpacked**, and pick the `extension` folder.
+   - Opera: open `opera://extensions`, turn on **Developer mode**, click **Load unpacked**, and pick the `extension` folder.
+   - Edge and Brave work the same way (`edge://extensions`, `brave://extensions`).
+3. **Reload any tabs that were already open.** The extension only starts in pages loaded after it was installed.
+4. **Updating later**: double-click `server\Update-FieldBridge.bat`. It uses only Windows PowerShell (nothing to install): it checks GitHub, shows what's new, downloads the latest version over the folder, and tells you what to reload (the extension in each browser, and the server if it changed). Your settings and `server\data\` are not touched. On the development PC (a Git folder) it stops and asks you to use `git pull` instead.
+
+## Use
+
+The mapping has two parts:
+- **Sources**: named values captured from the source app. Each is found by its label text and stored raw in `data.json`.
+- **Targets**: fields in the target app (for example an Ext JS app). Each is found by its label text and filled with a value built from source names. Transforms are applied at fill time.
+
+Labels are compared after removing everything except letters and digits and lowercasing, so `First and Last Name`, `First and<br>Last Name:` and `FIRST AND LAST NAME` all match. The first *visible* match is used, which skips hidden forms of earlier cases.
+
+You can write the mapping by hand (Options → Mapping), or let the picker add entries:
+
+**Source browser:** click the icon, then **Pick source**, and click the *value* (not its label). The panel suggests the label text in front of it and says whether that label finds the element you clicked. Give it a name such as `patientFirst`, then **Save**. From then on, each change of that value overwrites the stored one.
+
+**Target browser:** click **Pick target** and click the input. The panel reads its label. Choose a source under **Fill with**, and optionally a **Backup** used while that source has no data. Then click **Save**. To combine sources, choose **Combine / custom…** and type a template such as `{patientFirst} {patientLast}`. If the field already has a target, the panel shows its current choice. Then use **Fill now**, or tick **Auto-fill target fields**.
+
+**Options → Sources** lists every source: name, label text, page, **Send empty**, **Only when**, **Stored value** and how many targets use it. You can add a source by typing its label text, without the picker. Renaming a source also updates the targets that use it, and removing one warns you if a target depends on it.
+
+**Values in lists:** a label also works when it starts a line of a list (or a paragraph), with the value after it:
+- `<li>Callback Number- <b>555-0100</b></li>` → label `Callback Number` gives `555-0100`;
+- `<li>Is the caller the patient? <b>Yes</b></li>` → `Yes`;
+- `<li>Pharmacy:<ul><li><b>not provided.</b></li></ul></li>` → the line is empty after the label, so the first line under it counts: `not provided.`;
+- `<li>Patient Name- <b>Jane Doe</b><ul><li>Patient Lookup</li></ul></li>` → `Jane Doe` (lines under it are left out when the line has its own value).
+
+After the label must come `-`, `:` or `?`, or the value in its own element (`Form Name <b>…</b>`). So the label `Patient` does not catch the line `Patient Name- …`. A label that stands on its own (a cell or a `<label>`) is still found first. **Pick source** works on lists too: click the value and the panel suggests the text in front of it (or the question above it) as the label.
+
+**Leave out notes (italics, brackets):** a tick box per text source. It drops text in italics and in brackets from the value, e.g. `Visit Type: Follow-up (if there is more than one reason…)` gives `Follow-up`, and `Form Name Select GENERAL …` (with *Select* in italics) gives `GENERAL …`.
+
+**Sources that capture a choice:** in **Options → Sources**, the **Captures** column chooses what a source reads:
+- **Text after a label** (as before);
+- **Selected radio option**: the label of the selected option, e.g. `No`, found by the group's question (or by one of its options);
+- **Checkbox**: `ticked` or `unticked`.
+
+Example: in the source browser, a source `isPatient` captures the selected option of "Are you the patient?". In the target app, a row's rule says **Source** `isPatient` **equals** `No`. The picker still picks text; radio and checkbox sources are set up in Options.
+
+**Changing a stored value by hand:** in **Options → Sources**, type in a source's **Stored value** box (it saves when you leave the box), or click **Clear** to forget it. The popup's **Stored values** list does the same. A value you set stays until the value on the source page changes again; then capturing overwrites it as usual. Clearing one value needs the updated server: restart `Start-Server.bat` once after updating.
+
+**Options → Targets** lists every target with the same dropdowns. You can also type a label to add a target without the picker, change its page, or remove it. Changes save immediately.
+
+The **Transform** button on each row opens a step editor:
+- Choose steps from a list and fill in only the boxes each one needs. Steps can be added, reordered or removed.
+- A **Test** box shows the result live. It starts with the value this field would get from the data captured so far.
+- Invalid regex patterns are marked red and block saving.
+- Steps the editor doesn't know, such as something added by hand in the JSON, are kept as they are.
+
+Auto-fill won't overwrite a field you're typing in, or one you edited after it was filled, until a new value arrives or you switch to another rule.
+
+### Rules: fill or click only when…
+
+A target, a click row or a source can apply **only when** its rule is true. A rule is a group of conditions, and each group is one of three kinds:
+
+- **All of these must be true** (and)
+- **Any one of these is enough** (or)
+- **None of these may be true** (not)
+
+A group can also hold other groups, as deep as you like. That is how you mix "and" and "or", like brackets in a sum. For example, *(A or B or C) and (X or (Y and Z))* is:
+
+- **All of these**
+  - **Any one of these**: A, B, C
+  - **Any one of these**: X, and a group **All of these**: Y, Z
+
+Because every group is one kind only, a rule can never be read two ways.
+
+**A dropdown with something picked, not just typed.** *has text* is true as soon as anything is typed. For a field like *Relation* that needs a real option:
+- **is one of its list options**: true only when the field shows exactly one of its dropdown's options. The list is read the same way as for the doctor field: opened once with its arrow, read, closed, and kept. It is never opened while you're in that field, or for the popup. Until it's read, the test is false, and the rule is checked again as soon as the read finishes. An empty field is simply false (nothing is opened).
+- **is one of these**: you type the allowed options yourself, one per line (e.g. Mother, Father, Spouse). Nothing is opened, but you keep the list up to date. Works for sources too.
+
+Rules are checked again after every click, typing and auto-fill interval, so a field waits by itself: it fills the moment an option is picked.
+
+**Rules and other browsers.** Every condition is checked in the browser that has the row, on the page it shows. Only **sources** travel between browsers (through the server). To make a rule in the target app depend on a choice made in the other app, capture that choice as a source (below) and use a **Source** condition.
+
+| Condition | Choices | Example |
+|---|---|---|
+| **Radio option** | is selected / is not selected | *Are you the patient?* = *No* |
+| **Checkbox** | is ticked / is not ticked | *Interpreter Needed* is ticked |
+| **Source** (a captured value) | has text / is empty / equals / does not equal / contains / does not contain / matches regex / does not match regex / is one of these / is not one of these | `callNumber` has text; `loc` contains "Midtown"; `mrn` matches `^\d{6}$` |
+| **Field on the page** (by its label) | the same choices as a source, plus is / is not one of its list options; for a dropdown, the text it shows | *Phone* is empty; *Doctor* equals "Smith, John"; *Relation* is one of its list options |
+| **Text on the page** | is shown / is not shown | "Status: ✗" is shown |
+| **Page address** | contains / does not contain | the address contains `/intake` |
+| **Element on the page** (CSS selector) | is shown / is not shown | `#alerts .x-mask` is shown |
+| **Shared rule** | is true / is not true | *Caller is not the patient* is true |
+
+- **Editing a rule:** in Options, click a row's **Only when** button. It shows the rule in words, with brackets around inner groups, e.g. "(Are you the patient? = No or "Interpreter Needed" is ticked) and callNumber has text". An editor opens under the row:
+  - choose the top group's kind at the top;
+  - **+ Add a condition…** adds a condition, or a group under **A group (brackets)**;
+  - every group has its own kind and its own **+ Add to this group…**;
+  - ↑ ↓ move a condition or group, ✕ removes it, and conditions are numbered by place (2.1 = the first item of group 2);
+  - **Reads:** shows the rule in words while you edit;
+  - **Save rule** saves it. Removing every condition makes the row always apply. An empty group is left out.
+- **Shared rules:** **Options → Shared rules** holds rules with a name, such as *Caller is not the patient*. Use one anywhere with the condition **Shared rule**. Change it there and every row that uses it follows. In any rule editor, **Save as a shared rule…** turns that rule into a shared one and makes the row use it. Renaming a shared rule updates the places that use it, and a removed (or missing) one counts as false.
+- **Rules on sources:** in **Options → Sources**, a source's **Only when** is checked on the source page. Its value is captured only while the rule is true. Under the button you choose what is stored while the rule is false (and the source is on the page): **keep last value** (the default), **clear it**, or **set to…** a text of your own, e.g. `n/a`. A source condition there means the value on that page.
+- **Several rules per field.** **+ Rule** adds another row for the same field and opens its rule editor. The first row whose rule is true is used, and a row without a rule is the field's default.
+- **Naming a radio group.** Name it by the **question** shown just before it, or, if it has no question, choose **Group with option** and write one of its options (e.g. *Not Patient Related*).
+- **Elements not on the page:** a radio group, checkbox or field that isn't on the page makes its condition false. Sources and text are compared ignoring case.
+- **In the picker,** the **Only when** part sets a radio condition: click **Pick option**, then click an option on the page. Other kinds of condition, and several conditions, are set in Options.
+- **When things change** (with auto-fill on), every field whose rule changed is filled again, and a field no rule applies to any more is cleared, but only if it still holds what FieldBridge put there. Anything you typed yourself is kept. Rules are checked again after clicks and typing on the page, and at every auto-fill interval (which also catches newly captured values).
+- **Telling which option is selected:** a real checked radio, `aria-checked="true"`, or a class ending in "checked" on the option. The target app's Ext JS uses `x-form-cb-checked`.
+
+### Click when it appears
+
+**Options → Click when it appears** lists things FieldBridge clicks for you while auto-fill is on.
+
+- **Buttons, texts and selectors** are clicked once while they're shown, and again every time they're hidden and shown again. That covers an app reusing the same window, including when it "hides" a window by moving it off-screen.
+- **Checkboxes and radio options** are handled once per element, so your own tick or choice stands.
+- **If several elements match** (e.g. an old window is still in the page), the first one not handled yet is used.
+- **Hidden elements are ignored**: not displayed, made invisible, or moved off-screen. This also applies to labels and fields when filling.
+- **Timing:** hidden and re-shown elements are noticed at the auto-fill interval (Options → Server, default 2 seconds). A window closed and reopened faster than that may not be clicked again.
+
+| Kind | Found by | What it does | Example |
+|---|---|---|---|
+| **Button** | the start of its text | clicks it | "Check Account Alerts" |
+| **Checkbox** | its label | ticks (or unticks) it, only if it isn't already | "None of the above" |
+| **Radio option** | question (or "group with option") + option | selects it, only if nothing in the group is selected | "Are you the patient?" → "Yes" |
+| **Text** | any element showing exactly that text | clicks it | a tab "Insurance" |
+| **Selector** | a CSS selector | clicks it | last resort |
+
+**Adding one from the page:** in the popup, click **Pick click**, then click the element. The page doesn't react to that click.
+- **The panel works out the kind:** a checkbox gets its label, a radio option gets its question and option, a button gets the stable start of its text ("Check Account Alerts" from "Check Account Alerts … Status: ✗", with ✗ offered for **Only if its text contains**), and anything else gets its exact text.
+- **It checks your entry:** green means what you entered finds the element you clicked; orange means it finds a different one.
+- **Before saving** you can change anything, and add an **Only when** rule with **Pick option**.
+- **Saving the same thing again** updates its row instead of adding a second one.
+
+- **Only if its text contains** clicks only while the element's text has that in it. For example, click "Check Account Alerts" only while it shows ✗: after the alerts are checked the status changes, so a page reload doesn't open the window again.
+- **Only when** limits a row to while a radio option is selected, like the rules for targets.
+- **The old Pre-select rows** move into this list automatically, as Radio option rows.
+- **Nothing that saves or submits** (like "Click HERE when finished") is in the list unless you add it.
+
+### Formats
+
+**Options → Formats** holds named lists of steps, e.g. a format *name* = Trim + Title Case.
+
+- **Using one:** in a field's Transform, add the step **Use a format** and pick it. Every field using that format follows when you change it.
+- **Renaming** a format updates every place that uses it.
+- **Removing** one warns you if it's still in use.
+
+### Guide inside the file
+
+The top of `mapping.json` holds a `_guide` that explains every section with examples. It's rewritten on each save, so it always matches the current version.
+
+In the panel, green means the label (or selector) finds the element you clicked. Orange means it finds a different one, and the box shows which.
+
+### Shortcuts
+
+**Options → Shortcuts** gives keys to everything the popup does: **Fill now**, **turn auto-fill on / off**, **turn capturing on / off**, **Pick source**, **Pick target**, **Pick click**, and **open the settings in a new tab**.
+
+- **Page shortcut** (set right there): click an action's box and press the keys, e.g. Ctrl+Shift+F.
+  - It needs Ctrl, Alt or a function key (F1–F12), so it never gets in the way of typing. Esc cancels, and ✕ removes it.
+  - Keys already used by another action move to the new one, and the message says so.
+  - It works on every page FieldBridge runs on, inside iframes too, and the page itself doesn't see the key press.
+  - A short note on the page says what happened, e.g. "Fill now: filled 3." or "Auto-fill is on in this browser."
+- **Chrome shortcut**: Chrome's own, set on Chrome's shortcut page (**Change Chrome shortcuts…** opens it). These also work when the address bar has the focus or FieldBridge can't run on the page, and one can open the popup itself. Chrome doesn't let an extension set them, so the table only shows them.
+
+Use one kind or the other for an action, not the same keys for both. The popup's buttons show their page shortcut when you hover over them.
+
+### The popup
+
+The popup shows the current page and updates by itself every few seconds while it is open (⟳ checks at once). The buttons and settings stay at the top; only the lists below them scroll, and the popup never gets wider than its set width (long text wraps).
+
+**Conditions** (at the top) chooses how much of every rule to show: **closed** (click a rule to open it), **open where something is false ✗**, or **open everywhere**. It is remembered. A rule you open or close yourself stays that way until you change this choice.
+
+- **Sources on this page:** each source's value on the page, and whether it is captured, not on the page, empty, or held back by its rule. If the stored value is different, it shows that too.
+- **Targets on this page:** the value each field would get and a short state: *will fill*, *no data yet*, *left empty* (no rule applies) or *not on page*. It also says which rule applies when a field has several, whether its dropdown list was read, and what is in the field now if that's different.
+- **Stored values:** every source with what is stored for it now, on any page. **✎** lets you type a new value (Enter saves, Esc cancels); **✕** forgets it, so targets use their backup or show "no data yet".
+- **Clicks:** only the rows for this page, each with what it would do now, what it finds, and when it last clicked.
+- **Rules with ✓ and ✗:** click **Only when** under any row to see its rule as a tree. Every condition and group has ✓ (true now) or ✗ (false now), so you can see which part is stopping it. Shared rules open up to show their own conditions. For a field with several rules, all of them are listed and the one that applies is in bold.
+
+## Files
+
+`server\data\mapping.json`:
+
+```json
+{
+  "sources": {
+    "patientFirst": { "url": "source-app.example.com", "label": "Patient Name" },
+    "patientLast":  { "url": "source-app.example.com", "label": "Last Name" },
+    "callerName":   { "url": "source-app.example.com", "label": "Caller" },
+    "dob":          { "url": "source-app.example.com", "label": "DOB" }
+  },
+  "targets": [
+    { "url": "patientsync.example.com", "label": "First and Last Name",
+      "value": ["{patientFirst} {patientLast}", "{callerName}"], "transform": ["title"] },
+    { "url": "patientsync.example.com", "label": "Date of Birth", "value": "{dob}",
+      "transform": [{ "date": { "from": "MM/DD/YYYY", "to": "DD.MM.YYYY" } }] },
+    { "url": "patientsync.example.com", "label": "Relationship", "value": "{relationship}",
+      "when": { "question": "Are you the patient?", "selected": "No" } }
+  ],
+  "clicks": [
+    { "url": "patientsync.example.com", "question": "Are you the patient?", "option": "Yes" },
+    { "url": "patientsync.example.com", "button": "Check Account Alerts", "onlyIfText": "✗" },
+    { "url": "patientsync.example.com", "checkbox": "None of the above", "state": "ticked" }
+  ],
+  "formats": {
+    "name": ["trim", "title"]
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `url` | Page pattern. `app.example.com` = that host, any path; `localhost:3000/orders` = host + path prefix; `*` matches anything; a pattern with `://` is matched against the full URL; empty = every page. Inside an iframe, the iframe's own address counts. |
+| `label` | Label text (see matching above). **Target:** the field the label belongs to (`<label for>`, then `aria-label` / placeholder / title, then the first field after the text). **Source:** the element right after the label text, e.g. `<span>Patient Name:</span><span>John</span>` or `<td>DOB</td><td>03/07/1985</td>`. |
+| `occurrence` | Optional. `2` = the second visible match of the label. |
+| `selector` | CSS selector, used only when there is no `label`. |
+| `value` | (target) What goes into the field. `"{dob}"` = the captured value of source `dob`; this is what **Fill with** writes. `"{a} {b}"` combines sources, and other text is kept. A **list** sets fallbacks: the first entry whose sources all have data wins. `["{dob}", "{callerName}"]` is **Fill with** + **Backup**. In the example, the patient's name is used when captured, otherwise the caller's. Lists longer than two entries are edited in the JSON only. |
+| `transform` | (target) Transforms applied in order when filling. See below. |
+| `allowEmpty` | (source) Empty text is normally skipped, so a loading state doesn't wipe the stored value. Set `true` to send it anyway. |
+| `when` | (target or click) Optional rule: one condition, or `{ "all": [...] }` / `{ "any": [...] }`. Conditions: `{ "question" (or "group"), "selected" }`, `{ "checkbox", "ticked": true }`, `{ "source", "has": "text" \| "nothing" }`, `{ "source", "equals" \| "contains" }`, `{ "field", … same tests }`, `{ "pageText" }`; add `"not": true` to reverse a radio, equals, contains or page-text condition. See **Rules** above and the `_guide` in the file. |
+| `clicks` | Things clicked once when they appear: `{ "button": "..." }`, `{ "checkbox": "...", "state": "ticked" }`, `{ "question": "...", "option": "..." }`, `{ "text": "..." }` or `{ "selector": "..." }`, each with `url` and optionally `onlyIfText`, `when` and `delay` (milliseconds to wait after it appears before clicking, e.g. `1500`; the Options table shows it in seconds). See **Click when it appears** above. |
+| `formats` | Named step lists, used in a transform as `{ "format": "name" }`. |
+
+Transforms:
+
+| Transform | Does |
+|---|---|
+| `"trim"` `"upper"` `"lower"` `"title"` `"digits"` | Whitespace, case; `digits` keeps only digits. |
+| `{ "extract": "#(\\d+)" }` | Regex; keeps group 1 (or the whole match). No match = unchanged. |
+| `{ "replace": ["pattern", "replacement", "g"] }` | Regex replace. |
+| `{ "split": [" ", 0] }` | Part by index: `0` first word, `-1` last word. |
+| `{ "date": { "from": "MM/DD/YYYY", "to": "DD.MM.YYYY" } }` | Re-formats dates. Tokens: `YYYY YY MMMM MMM MM M DD D HH H mm ss`. No match = unchanged. |
+| `{ "map": { "M": "Male", "F": "Female" } }` | Translates values (exact key, then the label-style loose match). |
+| `{ "default": "x" }` `{ "prefix": "x" }` `{ "suffix": "x" }` | Value when empty; text added before / after a non-empty value. |
+| `{ "between": ["Order #", " "] }` | **Text between**: what comes after the first text and before the second (case ignored). Either may be `""` (from the start / to the end). If the first text isn't there, the value is unchanged. `Order #1234 shipped` → `1234`. |
+| `{ "format": "name" }` | Runs the named format's steps. |
+| `{ "if": test, "then": [steps], "else": [steps] }` | **If… then… else**: runs `then` when the test is true, otherwise `else` (either may be left out). Tests, on the value as it is at that step: `{ "has": "text" }`, `{ "has": "nothing" }`, `{ "equals": "x" }`, `{ "contains": "x" }`, `{ "matches": "regex" }`, and the list test below. Any test can have `"not": true`; combine with `{ "all": [...] }` / `{ "any": [...] }` (JSON only). |
+| `{ "list": "several", "of": [steps], "match": "word" }` (a test) | Counts the options in the **target field's dropdown list** that fit the value after the `of` steps (no `of` = the value itself). `"list"`: `several` (2+), `one`, `none`, `any` (1+). `"match"`: `word` (every word of it is a word of the option, in any order; the default), `start`, `contains`, `exact`. False when the field's list can't be read. |
+| `{ "listOption": "word" }` | **Use the field's list option that fits**: replaces the value with the one option that fits it. If none or several fit, the value is unchanged. |
+| `"list": ".x-boundlist-item"` (on the target) | Optional CSS selector for the list's items, when FieldBridge can't find the list by itself. |
+
+#### Doctors who share a last name
+
+The doctor field is a dropdown, so FieldBridge can check how many doctors in it have that last name:
+
+```json
+"transform": [
+  { "if": { "list": "several", "of": [{ "extract": "^[^,]+" }] },
+    "then": [{ "replace": ["^\\s*([^,]+?)\\s*,.*,\\s*([^,(]+?)\\s*\\(.*$", "$1 $2", ""] }, { "listOption": "word" }],
+    "else": [{ "extract": "^[^,]+" }] }
+]
+```
+
+- `Lane, MD, Alex (Primary)`: one Lane in the list → **Else** → `Lane`.
+- `Smith, MD, John (Primary)`: several Smiths → **Then** → `Smith John` → the list option with both words, e.g. `Smith, John`.
+
+How the list is read: a normal `<select>` directly. An Ext JS dropdown is opened once with its arrow, read, and closed again (you may see it flash once per case). The options are then kept for that field. Until the list is read, list tests are false, so **Else** runs. If a read gets no names (the list is still loading), it is tried again after 2 s, then 5 s, then every 15 s, and the field is filled again once it works. The console then shows `[FieldBridge] could not read the dropdown list of "<field>" (try N)`; if it keeps happening, set **Where its items are on the page** in the Transform editor.
+
+In Options, open the field's **Transform**, add **If… then… else**, and set up the test and both branches. Under **The field's dropdown list**, type a few options to try it with the Test box.
+
+A mapping in the first version's `fields` format is converted automatically when it's loaded.
+`server\data\data.json` holds the latest raw value of each source. It is cleared when the server starts or stops:
+
+```json
+{
+  "updatedAt": "2026-11-20T14:03:11.512+01:00",
+  "fields": {
+    "patientFirst": { "value": "john", "updatedAt": "2026-11-20T14:03:11.512+01:00", "source": "https://source-app.example.com/case/1" }
+  }
+}
+```
+
+## Server endpoints
+
+| Method | Path | |
+|---|---|---|
+| GET | `/health` | `{"ok":true}` |
+| GET | `/data` | data.json |
+| POST | `/data` | `{"fields":{"name":"value"},"source":"url"}`. Merges into data.json; each field is overwritten. `"name": null` removes that one value. |
+| DELETE | `/data` | Clears data.json. |
+| GET | `/mapping` | mapping.json |
+| POST | `/mapping` | Replaces mapping.json (must be valid JSON). |
+
+Start the server with `-LogReads` to also log every GET (auto-fill polls often, so these are hidden by default).
+
+## Troubleshooting
+
+**A click doesn't happen:** open the popup and look under **Clicks**. Each row says what it would do right now, and why:
+
+| Message | Meaning |
+|---|---|
+| Ready: will click … | It's about to be clicked at the next check |
+| Done: already clicked … | It was clicked; it's clicked again only after it's hidden or removed and shown again |
+| Waiting: its rule isn't true | Its **Only when** rule doesn't hold yet; open **Only when** under it to see which part is ✗ |
+| Waiting: its text doesn't contain "✗" | Its **Only if its text contains** guard |
+| Waiting: nothing visible on this page matches | Nothing shown has that text or label |
+| Not checked here: its Page pattern "…" doesn't match | The row's **Page** doesn't match this page or the frame the element is in |
+| Auto-fill is off in this browser … | Tick **Auto-fill target fields** |
+
+Each row also shows **Finds**: every element it matches right now, with its id and text, and which are already handled. **Last clicked** shows which element it clicked last, and when. Button rows match by the *start* of the text, so "Complete" also matches "Complete Task". If **Finds** shows a button you didn't mean, make the text longer.
+
+**It works on one PC but not another:** each PC has its own server and mapping, and each browser has its own settings. On the PC where it doesn't work, check:
+1. **The server** is running: the popup says "Server online".
+2. **Auto-fill target fields** is ticked in *that* browser's popup. It's a per-browser setting and starts off.
+3. **The extension** there is the current version: copy the newest `extension` folder over and reload it in `chrome://extensions` / `opera://extensions`.
+4. **The mapping** there has the same rows: copy `server\data\mapping.json` from the working PC, while the server is stopped.
+5. **The popup's Clicks section** shows why each row isn't clicking, e.g. a different page address.
+
+- **"FieldBridge is not running on this page"**: reload the tab. Extensions can't run on `chrome://` / `opera://` pages or the extension stores.
+- **"Server not reachable"**: the server window isn't running, or the port in Options doesn't match.
+- **"Could not start on port 8765"**: another copy is already running, or something else uses the port. Use `-Port`.
+- **A source or target isn't found**: check the label text in the popup and in Options. Labels must match exactly after removing case, spaces and punctuation, and only visible elements count.
+- **A target is filled visually but the app ignores it**: tell me which kind of control it is (date picker, custom dropdown, etc.); those need specific handling.
+- **Iframes**: the extension runs in every frame, so apps inside an iframe work. The picker highlights in whichever frame the mouse is over, and a field picked inside an iframe defaults its page pattern to the iframe's host, not the outer page's. The popup combines all frames.
+- **After updating the extension files**, click the reload icon on the extension card in `chrome://extensions` / `opera://extensions`, then reload the app's tab.

@@ -1,0 +1,116 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="ui.css">
+  <style>
+    /* A fixed width (nothing may widen the popup) and a pinned top: only the lists scroll.
+       Chrome makes a popup at most 600 px tall. */
+    html, body { width: 380px; max-width: 380px; overflow: hidden; }
+    body { margin: 0; padding: 0; max-height: 590px; display: flex; flex-direction: column; }
+    .pinned { flex: none; padding: 12px 12px 8px; border-bottom: 1px solid var(--line); }
+    .scroll { flex: 1 1 auto; min-height: 60px; overflow-y: auto; overflow-x: hidden; padding: 0 12px 10px; }
+    .scroll * { min-width: 0; max-width: 100%; box-sizing: border-box; }
+    .view { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+    .view select { flex: 1; font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--border); border-radius: 6px; padding: 3px 4px; }
+    header { display: flex; align-items: center; gap: 8px; margin: 0 0 2px; }
+    h1 { font-size: 15px; margin: 0; display: flex; align-items: center; gap: 8px; flex: 1; }
+    #refresh { padding: 2px 8px; font-size: 14px; line-height: 1.2; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block; }
+    .dot.ok { background: var(--ok); }
+    .dot.bad { background: var(--bad); }
+    .server { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
+    .toggles label { display: flex; align-items: center; gap: 8px; margin: 3px 0; font-size: 13px; }
+    .buttons { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; margin: 10px 0 6px; }
+    .buttons button { padding: 6px 4px; font-size: 12px; }
+    .buttons .wide { grid-column: span 3; font-size: 13px; }
+    #result { font-size: 12px; min-height: 16px; }
+
+    h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 6px; display: flex; gap: 6px; }
+    h2 .count { text-transform: none; letter-spacing: 0; }
+    ul.items { list-style: none; padding: 0; margin: 0; font-size: 12px; display: flex; flex-direction: column; gap: 6px; }
+    .item { border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; }
+    .item.st-ok { border-left: 3px solid var(--ok); }
+    .item.st-wait { border-left: 3px solid var(--warn); }
+    .item.st-bad { border-left: 3px solid var(--bad); }
+    .top { display: flex; gap: 6px; align-items: baseline; }
+    .name { font-weight: 600; flex: 1; overflow-wrap: anywhere; }
+    .pill { font-size: 11px; white-space: nowrap; padding: 0 6px; border-radius: 9px; background: var(--btn); color: var(--muted); }
+    .pill.st-ok { color: var(--ok); }
+    .pill.st-wait { color: var(--warn); }
+    .pill.st-bad { color: var(--bad); }
+    .val { font-family: Consolas, "Cascadia Mono", monospace; margin-top: 2px; overflow-wrap: anywhere;
+           display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+    .val.none { color: var(--muted); font-family: inherit; font-style: italic; }
+    .line { color: var(--muted); margin-top: 2px; overflow-wrap: anywhere; }
+    .line.ok { color: var(--ok); }
+    .line.bad { color: var(--bad); }
+    .empty { color: var(--muted); font-size: 12px; }
+
+    details { margin-top: 4px; }
+    summary { cursor: pointer; color: var(--muted); overflow-wrap: anywhere; }
+    summary .mark { margin-right: 4px; }
+    ul.tree { list-style: none; margin: 2px 0 0; padding: 0 0 0 14px; border-left: 1px dashed var(--line); }
+    ul.tree.top { padding-left: 2px; border-left: 0; }
+    ul.tree li { margin: 2px 0; overflow-wrap: anywhere; }
+    .mark { font-weight: 700; display: inline-block; width: 1.1em; }
+    .mark.ok { color: var(--ok); }
+    .mark.bad { color: var(--bad); }
+    .group-name { color: var(--muted); }
+    .rowhead { margin-top: 4px; }
+    .rowhead.active { font-weight: 600; }
+
+    .stored-row { display: flex; gap: 6px; align-items: center; }
+    .stored-row .name { flex: 0 1 auto; max-width: 40%; }
+    .stored-row .val { flex: 1; margin: 0; -webkit-line-clamp: 1; }
+    .stored-row button, .stored-edit button { padding: 1px 7px; font-size: 12px; }
+    .stored-edit { display: flex; gap: 4px; margin-top: 4px; }
+    .stored-edit input { flex: 1; padding: 3px 6px; font-size: 12px; }
+    .foot { flex: none; padding: 6px 12px 8px; border-top: 1px solid var(--line); font-size: 12px; display: flex; justify-content: space-between; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="pinned">
+  <header>
+    <h1><span id="dot" class="dot"></span> FieldBridge</h1>
+    <button id="refresh" title="Check this page again (it also updates by itself every few seconds)">⟳</button>
+  </header>
+  <div id="server" class="server">Checking server…</div>
+
+  <div class="toggles">
+    <label><input type="checkbox" id="captureEnabled"> Capture source fields in this browser</label>
+    <label><input type="checkbox" id="autoFill"> Auto-fill target fields</label>
+  </div>
+
+  <div class="buttons">
+    <button id="pickSource" title="Click a value on the source page to capture it">Pick source</button>
+    <button id="pickTarget" title="Click a field on the target page to fill it">Pick target</button>
+    <button id="pickClick" title="Something FieldBridge clicks for you when it appears: a button, checkbox, radio option, tab…">Pick click</button>
+    <button id="fillNow" class="primary wide">Fill now</button>
+  </div>
+  <div id="result"></div>
+  <label class="view">Conditions
+    <select id="ruleView" title="How much of each rule to show (click a rule to open or close it yourself)">
+      <option value="none">closed (click a rule to open it)</option>
+      <option value="false">open where something is false ✗</option>
+      <option value="all">open everywhere</option>
+    </select>
+  </label>
+  </div>
+
+  <div class="scroll" id="lists">
+  <h2>Sources on this page <span class="count" id="sourcesCount"></span></h2>
+  <ul class="items" id="sources"></ul>
+  <h2>Targets on this page <span class="count" id="targetsCount"></span></h2>
+  <ul class="items" id="targets"></ul>
+  <h2>Stored values <span class="count" id="storedCount"></span></h2>
+  <ul class="items" id="stored"></ul>
+  <h2>Clicks <span class="count" id="clicksCount"></span></h2>
+  <ul class="items" id="clicks"></ul>
+  </div>
+
+  <div class="foot"><a href="#" id="options">Options, rules &amp; stored data</a><span id="updated"></span></div>
+  <script src="mapping.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.aps
+*.VC.db
+*.VC.opendb
+ipch/
+
+# Build output
+[Dd]ebug/
+[Rr]elease/
+x64/
+x86/
+Win32/
+[Bb]in/
+[Oo]bj/
+build/
+out/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+vcpkg_installed/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.idb
+*.pch
+*.ipch
+*.tlog
+*.lastbuildstate
+*.iobj
+*.ipdb
+
+# Built programs (third-party libraries kept in lib/ or Dependencies/ stay tracked)
+*.exe
+*.dll
+!lib/**/*.dll
+!Dependencies/**/*.dll
+
+# Scratch and logs
+*.log
+*.bak
+__pycache__/
+node_modules/
+Thumbs.db
+desktop.ini
+
+# Updater stamp (folders updated without Git)
+.fieldbridge-commit
+
+# Local samples copied from real pages
+h.html

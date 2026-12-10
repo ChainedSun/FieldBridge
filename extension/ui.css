@@ -1,0 +1,63 @@
+:root {
+  --bg: #ffffff;
+  --fg: #1d2433;
+  --muted: #687185;
+  --line: #e3e7ee;
+  --field: #ffffff;
+  --border: #c5ccd8;
+  --btn: #f4f6f9;
+  --btn-hover: #e9edf3;
+  --accent: #2f7cf6;
+  --accent-hover: #1f68da;
+  --ok: #18a058;
+  --bad: #d03b3b;
+  --warn: #b7791f;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b1f29;
+    --fg: #e6e9ef;
+    --muted: #9aa3b5;
+    --line: #2d3342;
+    --field: #141821;
+    --border: #3a4152;
+    --btn: #272d3b;
+    --btn-hover: #323a4c;
+    --accent: #3d86f7;
+    --accent-hover: #5596f8;
+    --warn: #e0a84a;
+    color-scheme: dark;
+  }
+}
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+a { color: var(--accent); }
+button {
+  font: inherit;
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--btn);
+  color: var(--fg);
+  cursor: pointer;
+}
+button:hover { background: var(--btn-hover); }
+button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.primary:hover { background: var(--accent-hover); }
+button.danger { color: var(--bad); }
+input[type=text], input[type=number], textarea {
+  font: inherit;
+  background: var(--field);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+textarea { font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; }
+.ok { color: var(--ok); }
+.bad { color: var(--bad); }
