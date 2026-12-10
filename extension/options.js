@@ -1739,6 +1739,11 @@ function sourceFindCell(name, s) {
     parts.push(text);
   }
   if (kind === 'text' || kind === 'after') {
+    const until = el('input', { type: 'text', value: s.until || '', placeholder: 'Value ends before: end of the line' });
+    until.title = 'Optional: words where the value stops, e.g. "Thanks" or "Additional Details". The value then runs on over\n'
+      + 'several lines (line breaks kept) up to them. Several: separate them with | (the first that comes wins). Empty = the end of the line.';
+    until.addEventListener('change', () => save((src) => { const v = until.value.trim(); if (v) src.until = v; else delete src.until; }));
+    parts.push(until);
     // "Visit Type: Follow-up (if there is more than one reason…)" -> "Follow-up"
     const notes = el('input', { type: 'checkbox', checked: !!s.dropNotes });
     notes.addEventListener('change', () => save((src) => { if (notes.checked) src.dropNotes = true; else delete src.dropNotes; }));

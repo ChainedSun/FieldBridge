@@ -94,6 +94,8 @@ async function upsertSource(name, source) {
   const old = m.sources[name] || {};
   const { label, selector, after, question, group, checkbox, ...extra } = old;
   if (source.after) delete extra.occurrence;   // the picker worked out which place the words are in
+  delete extra.until;                          // the picker shows "Value ends before", so it decides it
+  if (source.until) extra.until = source.until;
   m.sources[name] = { url: source.url || '', ...placeOf(source), ...extra, url: source.url || '' };
   return saveMapping(m);
 }

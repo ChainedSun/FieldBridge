@@ -137,14 +137,76 @@
   // What a found source element holds: for a line found by the source's label, the text after
   // that label; otherwise the element's own text (or value). Worked out from the source itself,
   // so a selector source reads its element's whole text even when a label source shares it.
+  // With "until", the value runs on from where it starts (over several lines if needed) up to
+  // those words; while they are not found, it stops at the end of its line as usual.
   function sourceText(el, src = {}) {
+    valueStart = null;
+    let v = null;
     if (src.label) {
       for (const one of labelChoices(src.label)) {
-        const v = lineValue(el, normLabel(one), !!src.dropNotes);
-        if (v !== null) return v;
+        v = lineValue(el, normLabel(one), !!src.dropNotes);
+        if (v !== null) break;
       }
     }
-    return readElement(el, !!src.dropNotes);
+    if (v === null) {
+      v = readElement(el, !!src.dropNotes);
+      valueStart = { node: el, offset: 0 };
+    }
+    if (src.until) {
+      const longer = readUntil(valueStart || { node: el, offset: 0 }, src.until, !!src.dropNotes);
+      if (longer !== null) return longer;
+    }
+    return v;
+  }
+
+  // ---------------------------------------------------------------- where a value ends ("until")
+
+  // Where the value just read starts on the page ({ node, offset }); set while reading a line.
+  let valueStart = null;
+  const BLOCK_SELECTOR = 'div, p, li, tr, td, th, dd, dt, h1, h2, h3, h4, h5, h6, blockquote, pre, section, article, header, footer, table';
+
+  // The page's text from a point on, in reading order, up to the first of the "until" words
+  // (several with |; the earliest one on the page wins). Line breaks are kept. null when none of
+  // them comes within a few thousand characters (then the value stops at the end of its line).
+  function readUntil(start, until, dropNotes, max = 5000) {
+    if (!start || !start.node || !document.body) return null;
+    const hidden = (n) => n.nodeType === Node.ELEMENT_NODE && (SKIP_TAGS.has(n.localName)
+      || (typeof n.checkVisibility === 'function' && !n.checkVisibility({ visibilityProperty: true })));
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT,
+      { acceptNode: (n) => (hidden(n) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT) });
+    let out = '';
+    let lastBlock = null;
+    const addText = (n, from) => {
+      const parent = n.parentElement;
+      if (!parent) return;
+      const block = parent.closest(BLOCK_SELECTOR);
+      if (lastBlock && block !== lastBlock && !out.endsWith('\n')) out += '\n';
+      lastBlock = block;
+      if (dropNotes && parent.closest('i, em')) return;
+      const t = n.nodeValue.slice(from);
+      out += keepsNewlines(parent) ? t : t.replace(/\s+/g, ' ');
+    };
+    walker.currentNode = start.node;
+    if (start.node.nodeType === Node.TEXT_NODE) addText(start.node, start.offset || 0);
+    let n;
+    while (out.length < max && (n = walker.nextNode())) {
+      if (n.nodeType === Node.TEXT_NODE) addText(n, 0);
+      else if (n.localName === 'br') out += '\n';
+    }
+    let cut = -1;
+    for (const one of labelChoices(until)) {
+      const re = phrasePattern(one);
+      let at = -1;
+      if (re) { re.lastIndex = 0; const m = re.exec(out); if (m) at = m.index; }
+      // Typed exactly (with its dashes or stars, "--- end of notes"), it also counts from its first character.
+      const exact = out.toLowerCase().indexOf(one.toLowerCase());
+      if (exact >= 0 && (at < 0 || exact < at)) at = exact;
+      if (at >= 0 && (cut < 0 || at < cut)) cut = at;
+    }
+    if (cut < 0) return null;
+    // Lines without a letter or digit (a row of dashes) are left out.
+    return out.slice(0, cut).split('\n').map((line) => (dropNotes ? withoutBrackets(line) : normalize(line)))
+      .filter((line) => /[\p{L}\p{N}]/u.test(line)).join('\n').replace(/^[\s\-–—:?.,=>#№]+/, '').trim();
   }
 
   // Raw value of a source element. null = nothing to send.
@@ -409,14 +471,23 @@
   function valueFrom(pieces, end, dropNotes) {
     let pos = 0;
     let value = '';
+    valueStart = null;
     for (const p of pieces) {
       const start = pos;
       pos += p.text.length;
+      if (!valueStart && pos > end && p.node) valueStart = { node: p.node, offset: p.at + Math.max(0, end - start) };
       if (pos <= end || (dropNotes && p.note)) continue;
       value += p.text.slice(Math.max(0, end - start));
     }
+    if (!valueStart && pieces.length) {
+      const last = pieces[pieces.length - 1];
+      if (last.node) valueStart = { node: last.node, offset: last.at + last.text.length };
+    }
     return cleanLineValue(value, dropNotes);
   }
+
+  // Where a line of text (or a list line) starts, for "until".
+  const startOf = (pieces) => { const p = pieces.find((x) => x.node); return p ? { node: p.node, offset: p.at } : null; };
 
   // ---------------------------------------------------------------- text after a phrase
 
@@ -468,8 +539,9 @@
           const next = segs[k + 1];
           if (!value && next && !looksLikeLabelLine(next)) {
             value = cleanLineValue(next.filter((p) => !(dropNotes && p.note)).map((p) => p.text).join(''), dropNotes);
+            valueStart = startOf(next);
           }
-          yield { line, seg: segs[k], value };
+          yield { line, seg: segs[k], value, start: valueStart };
         }
       }
       if (any) return;
@@ -488,11 +560,13 @@
     // The label alone on its line of text, the value on the next one ("Pharmacy:" then "Main St").
     const next = segs[k + 1];
     if (next && !looksLikeLabelLine(next)) {
+      valueStart = startOf(next);
       return cleanLineValue(next.filter((p) => !(dropNotes && p.note)).map((p) => p.text).join(''), dropNotes);
     }
     const inner = [...line.querySelectorAll(NESTED_LIST)].find((l) => l.closest(LINE) === line || l.parentElement === line);
     const first = inner && inner.querySelector('li, td');
     if (!first) return '';
+    valueStart = { node: first, offset: 0 };
     return cleanLineValue(linePieces(first).filter((p) => !(dropNotes && p.note)).map((p) => p.text).join(''), dropNotes);
   }
 
@@ -598,6 +672,13 @@
       if (n >= 200) break;
     }
     return first;
+  }
+
+  // Picker: do the "until" words come after the value found (so the value ends there)?
+  function shownEndsAt(found, how, label, until) {
+    if (how === 'phrase') { const hit = pickedAfter(label); return !!hit && readUntil(hit.start, until, false) !== null; }
+    sourceText(found, how === 'label' ? { label } : {});
+    return readUntil(valueStart || { node: found, offset: 0 }, until, false) !== null;
   }
 
   function labelBefore(el) {
@@ -1051,7 +1132,9 @@
       case 'after': {
         const found = findAfter(src.after, src.occurrence, !!src.dropNotes);
         if (!found) return undefined;
-        return found.value === '' && !src.allowEmpty ? null : found.value;
+        const longer = src.until ? readUntil(found.start, src.until, !!src.dropNotes) : null;
+        const v = longer !== null ? longer : found.value;
+        return v === '' && !src.allowEmpty ? null : v;
       }
       default: {
         const el = locateSource(src);
@@ -1885,6 +1968,9 @@
       <label class="for-label">Label text <span class="help">(matched ignoring case, spaces and punctuation; for a source, several labels can be given as Phone | Callback)</span>
         <input class="label" autocomplete="off" spellcheck="false" placeholder="e.g. First and Last Name">
       </label>
+      <label class="for-source">Value ends before <span class="help">(optional: words where the value stops, e.g. Thanks; it may then run over several lines. Empty = the end of the line)</span>
+        <input class="until" autocomplete="off" spellcheck="false" placeholder="end of the line">
+      </label>
       <label class="for-source tick-row"><input type="checkbox" class="anywhere"> The words can be anywhere in a line <span class="help">(captures the text after them, e.g. "call back at" in "Please call back at 555-0100")</span></label>
       <div class="lookup"></div>
       <label class="for-target">Fill with
@@ -1982,6 +2068,7 @@
     $('.selector').addEventListener('input', updateLookup);
     $('.label').addEventListener('input', updateLookup);
     $('.anywhere').addEventListener('change', updateLookup);
+    $('.until').addEventListener('input', updateLookup);
     $('.name').addEventListener('input', updateNote);
     $('.value').addEventListener('input', updateNote);
     $('.fill').addEventListener('change', onFillChanged);
@@ -2379,6 +2466,7 @@
       + ' Checkboxes, sources, fields, page text and several conditions: Save + more settings…)';
 
     $('.name').value = '';
+    $('.until').value = '';
     $('.value').value = '';
     $('.when-q').value = '';
     $('.when-sel').value = '';
@@ -2503,10 +2591,12 @@
     let how = '';
     const anywhere = isSource && $('.anywhere').checked;
     let afterValue = null;
+    let afterStart = null;
     if (label && anywhere) {
       const hit = pickedAfter(label);
       found = hit ? hit.line : null;
       afterValue = hit ? hit.value : null;
+      afterStart = hit ? hit.start : null;
       how = 'phrase';
     } else if (label) {
       found = isSource ? findSourceByLabel(label) : findTargetByLabel(label);
@@ -2541,7 +2631,19 @@
     placeBox(picker.shown, found && found !== picker.selected && !sameLine ? 'other' : null);
     $('.box').classList.add('picked');
     const shownEl = found || picker.selected;
-    $('.preview').textContent = shownEl ? ((how === 'phrase' && found ? afterValue : found && how === 'label' ? sourceText(shownEl, { label }) : readElement(shownEl)) || '(empty)') : '';
+    const until = isSource ? $('.until').value.trim() : '';
+    let shown = '';
+    if (shownEl) {
+      if (how === 'phrase' && found) {
+        const longer = until ? readUntil(afterStart, until, false) : null;
+        shown = longer !== null ? longer : afterValue;
+      } else if (found && how === 'label') shown = sourceText(shownEl, { label, until });
+      else shown = isSource && until ? sourceText(shownEl, { until }) : readElement(shownEl);
+    }
+    $('.preview').textContent = shownEl ? (shown || '(empty)') : '';
+    if (until && found && isSource && !shownEndsAt(found, how, label, until)) {
+      lookup.textContent += ` "${until}" does not come after the value: it stops at the end of its line.`;
+    }
     updateNote();
   }
 
@@ -2669,6 +2771,8 @@
     if (!located) { err.textContent = anywhere ? 'These words are not in any line of this page.' : `The ${label ? 'label' : 'selector'} finds nothing on this page.`; return; }
 
     const place = anywhere ? { url, after: label, ...(picked.occurrence > 1 ? { occurrence: picked.occurrence } : {}) } : label ? { url, label } : { url, selector };
+    const until = isSource ? $('.until').value.trim() : '';
+    if (until) place.until = until;
     let msg;
     if (isSource) {
       const name = $('.name').value.trim();

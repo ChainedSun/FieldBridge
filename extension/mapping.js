@@ -56,6 +56,8 @@
     '    "Please call back at 555-0100 today." -> "555-0100 today." (to the end of that line; "Text between" or',
     '    "Extract" in the target\'s transform can cut it shorter). Case, spaces and punctuation are ignored;',
     '    several phrases with |; "occurrence": 2 takes the second place it appears.',
+  '  "until": "Thanks" says where the value ends: it runs on from the label (over several lines, line breaks kept)',
+    '    up to those words. Several with |, the first that comes wins. Left out = the end of the line.',
   '  "dropNotes": true leaves out notes: text in italics and in brackets ("Follow-up (if …)" -> "Follow-up").',
     '  "allowEmpty": true also sends empty text (normally skipped so a loading screen does not wipe the value).',
     '  Instead of "label", a source can capture a choice (so a rule in the other browser can depend on it):',
