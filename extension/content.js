@@ -339,16 +339,31 @@
     if (!want) return null;
     const nth = Math.max(1, parseInt(occurrence, 10) || 1);
     let count = 0;
+    let spare = null;   // an empty form field with this label: used only when nothing else has it
     for (const el of textLabelElements(want)) {
       if (!isVisible(el)) continue;
       const v = valueAfterLabel(el);
-      if (v && ++count >= nth) return v;
+      if (!v) continue;
+      if (isWaitingField(v)) { spare = spare || v; continue; }
+      if (++count >= nth) return v;
     }
     count = 0;
     for (const line of linesStartingWith(want)) {
+      // A form row ("Location:" and its empty box) has no text value of its own: skip it too.
+      const field = lineValue(line, want, false) === '' && [...line.querySelectorAll(FILLABLE)].find(isWaitingField);
+      if (field) { spare = spare || field; continue; }
       if (++count >= nth) { lineLabels.set(line, want); return line; }
     }
-    return null;
+    return spare;
+  }
+
+  // A form field with nothing of its own to capture: empty, or holding what FieldBridge filled in.
+  // The same label is often also in instructions on that page ("Location: Maple Ridge" in a list
+  // beside the form's own Location field); a source reads those instead.
+  function isWaitingField(el) {
+    if (!(isFormField(el) || el.isContentEditable)) return false;
+    const now = currentValueOf(el);
+    return String(now).trim() === '' || (lastFilled.has(el) && lastFilled.get(el) === now);
   }
 
   // ---------------------------------------------------------------- labels inside list lines
@@ -512,7 +527,9 @@
   // Every place the words appear, in page order (for the first phrase of a "|" list that is on
   // the page): { line, seg, value }, seg = the line of text they are in.
   function* afterMatches(phrase, dropNotes = false) {
+    let spares = null;   // places that are only a form's own empty field label (used when nothing else is found)
     for (const one of labelChoices(phrase)) {
+      const waiting = [];
       let any = false;
       const re = phrasePattern(one);
       if (!re || !document.body) continue;
@@ -534,18 +551,22 @@
         const text = segs[k].map((p) => p.text).join('');
         if (!normLabel(text).includes(want)) continue;
         for (const m of text.matchAll(re)) {
-          any = true;
           let value = valueFrom(segs[k], m.index + m[0].length, dropNotes).replace(/^[#№]\s*/, '');
           const next = segs[k + 1];
           if (!value && next && !looksLikeLabelLine(next)) {
             value = cleanLineValue(next.filter((p) => !(dropNotes && p.note)).map((p) => p.text).join(''), dropNotes);
             valueStart = startOf(next);
           }
-          yield { line, seg: segs[k], value, start: valueStart };
+          const hit = { line, seg: segs[k], value, start: valueStart };
+          if (!value && [...line.querySelectorAll(FILLABLE)].some(isWaitingField)) { waiting.push(hit); continue; }
+          any = true;
+          yield hit;
         }
       }
       if (any) return;
+      if (!spares && waiting.length) spares = waiting;
     }
+    if (spares) yield* spares;
   }
 
   // A line of text that looks like another "Label: value" line (not a value of its own).

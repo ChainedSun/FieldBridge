@@ -58,6 +58,8 @@
     '    several phrases with |; "occurrence": 2 takes the second place it appears.',
   '  "until": "Thanks" says where the value ends: it runs on from the label (over several lines, line breaks kept)',
     '    up to those words. Several with |, the first that comes wins. Left out = the end of the line.',
+  '  A form field that is empty, or holds what FieldBridge filled in, gives way to the same label in text on the page',
+    '    (instructions beside the form they fill): the source reads the text.',
   '  "dropNotes": true leaves out notes: text in italics and in brackets ("Follow-up (if …)" -> "Follow-up").',
     '  "allowEmpty": true also sends empty text (normally skipped so a loading screen does not wipe the value).',
     '  Instead of "label", a source can capture a choice (so a rule in the other browser can depend on it):',
