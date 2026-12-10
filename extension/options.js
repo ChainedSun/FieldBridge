@@ -217,6 +217,28 @@ function targetRow(t, i, names) {
   const actions = el('td', { class: 'actions' }, [addRule, ' ', remove]);
 
   const parsed = Lib.parseSimpleValue(t.value);
+  const ways = Lib.valueToWays(t.value);
+  if (ways && (!parsed || parsed.custom !== undefined)) {
+    const isOpen = !!valOpen && valOpen.index === i;
+    const btn = el('button', { class: 'tx-btn' + (isOpen ? ' open' : ''), textContent: summarizeValue(t.value), title: 'Edit the combined value' });
+    btn.addEventListener('click', () => { valOpen = isOpen ? null : openValue(t.value, i); renderTables(); });
+    const toSource = el('select');
+    toSource.append(el('option', { value: '', textContent: 'Fill with one source instead…' }));
+    for (const n of names) toSource.append(el('option', { value: n, textContent: n }));
+    toSource.addEventListener('change', () => {
+      if (!toSource.value) return;
+      if (!confirm(`Replace the combined value with just {${toSource.value}}?`)) { toSource.value = ''; return; }
+      if (valOpen && valOpen.index === i) valOpen = null;
+      commit((m) => { m.targets[i].value = `{${toSource.value}}`; });
+    });
+    const fallbacks = ways.length - 1;
+    return el('tr', {}, [
+      el('td', {}, label), el('td', {}, page),
+      el('td', {}, [btn, el('div', { class: 'combine-switch' }, toSource)]),
+      el('td', { class: 'help', textContent: fallbacks ? `${fallbacks} fallback${fallbacks > 1 ? 's' : ''} (in Combine)` : '—' }),
+      whenCell(t, i), transformCell(t, i), actions,
+    ]);
+  }
   if (!parsed) {
     const cell = el('td', { class: 'complex', colSpan: 2 }, [
       el('code', { textContent: JSON.stringify(t.value) }),
@@ -225,41 +247,192 @@ function targetRow(t, i, names) {
     return el('tr', {}, [el('td', {}, label), el('td', {}, page), cell, whenCell(t, i), transformCell(t, i), actions]);
   }
 
-  const isCustom = parsed.custom !== undefined;
-  const fill = sourceSelect(names, isCustom ? '' : parsed.fill, { emptyText: '— choose —', withCustom: true });
-  if (isCustom) fill.value = CUSTOM;
-  const custom = el('input', { type: 'text', class: 'custom', value: isCustom ? parsed.custom : '', placeholder: '{patientFirst} {patientLast}' });
-  custom.hidden = !isCustom;
+  const fill = sourceSelect(names, parsed.fill, { emptyText: '— choose —', withCustom: true });
   const backup = sourceSelect(names, parsed.backup, { emptyText: '— none —', withCustom: false });
 
-  const save = () => {
-    const isC = fill.value === CUSTOM;
-    if (isC && !custom.value.trim()) return;   // wait for the template to be typed
-    commit((m) => {
-      m.targets[i].value = Lib.buildSimpleValue({
-        fill: isC ? '' : fill.value,
-        custom: isC ? custom.value : null,
-        backup: backup.value,
-      });
-    });
-  };
-  fill.addEventListener('change', () => {
-    custom.hidden = fill.value !== CUSTOM;
-    if (fill.value === CUSTOM) custom.focus();
-    save();
+  const save = () => commit((m) => {
+    m.targets[i].value = Lib.buildSimpleValue({ fill: fill.value, backup: backup.value });
   });
-  custom.addEventListener('change', save);
+  fill.addEventListener('change', () => {
+    if (fill.value !== CUSTOM) { save(); return; }
+    // Combine: open the editor, starting from what is chosen now (saved only with its Save).
+    fill.value = parsed.fill || '';
+    valOpen = openValue(t.value, i);
+    if (!valOpen.ways[0].length) valOpen.ways[0].push({ id: ++partId, source: '' });
+    renderTables();
+  });
   backup.addEventListener('change', save);
 
   return el('tr', {}, [
     el('td', {}, label),
     el('td', {}, page),
-    el('td', {}, [fill, custom]),
+    el('td', {}, fill),
     el('td', {}, backup),
     whenCell(t, i),
     transformCell(t, i),
     actions,
   ]);
+}
+
+// ---------------------------------------------------------------- combine (a value built from pieces)
+
+// The open Combine editor: { index, ways: [[part]] }. A part is { id, source } (a source's
+// value), { id, text } (your own text, line breaks allowed) or { id, newline: true }.
+// Ways are tried top to bottom; the first whose sources all have data is filled in.
+let valOpen = null;
+let partId = 0;
+
+function openValue(value, index) {
+  const ways = (Lib.valueToWays(value) || [[]]).map((parts) => parts.map((p) => ({ id: ++partId, ...p })));
+  if (!ways.length) ways.push([]);
+  return { index, ways };
+}
+
+// A short view of a value for its button: the first way, with ↵ for new lines.
+function summarizeValue(value) {
+  const ways = Lib.valueToWays(value) || [];
+  if (!ways.length) return 'Combine…';
+  const first = ways[0].map((p) => (p.source !== undefined ? `{${p.source}}` : p.newline ? '↵' : `"${p.text}"`)).join(' + ');
+  return (first || '(empty)') + (ways.length > 1 ? ` (+${ways.length - 1} fallback)` : '');
+}
+
+// Stored data as a template lookup (undefined = no data for that source yet).
+function storedLookup(n) {
+  const e = ((lastData && lastData.fields) || {})[n];
+  if (e === undefined || e === null) return undefined;
+  return typeof e === 'object' ? (e.value ?? undefined) : String(e);
+}
+
+// A text box that grows with its lines (Enter makes a new line).
+function growingBox(value, placeholder, onInput) {
+  const box = el('textarea', { rows: 1, placeholder, class: 'grow' });
+  box.value = value;
+  const fit = () => { box.style.height = 'auto'; box.style.height = box.scrollHeight + 2 + 'px'; };
+  box.addEventListener('input', () => { fit(); onInput(box.value); });
+  requestAnimationFrame(fit);
+  return box;
+}
+
+function valueEditorRow(t, i, names) {
+  const st = valOpen;
+  const waysBox = el('div');
+  const output = el('div', { class: 'tx-out' });
+  const used = el('div', { class: 'help' });
+  const problemsBox = el('div', { class: 'status bad' });
+  const sourceNames = names;
+
+  const update = () => {
+    const value = Lib.waysToValue(st.ways.map((parts) => parts.filter((p) => p.source !== '')));
+    const r = Lib.renderTemplate(value, storedLookup);
+    problemsBox.textContent = '';
+    if (r.value === null) {
+      output.textContent = value === '' ? '(nothing chosen)' : '(not filled yet)';
+      output.classList.add('empty');
+      used.textContent = value === '' ? '' : `Waiting for data from: ${r.missing.join(', ')}.`;
+      return;
+    }
+    output.textContent = r.value === '' ? '(empty)' : r.value;
+    output.classList.toggle('empty', r.value === '');
+    const list = Array.isArray(value) ? value : [value];
+    const k = list.indexOf(r.template);
+    used.textContent = list.length > 1 ? `Uses way ${k + 1} with the data stored now.` : 'With the data stored now.';
+  };
+
+  const partRow = (parts, p, k) => {
+    const row = el('div', { class: 'tx-step val-part' });
+    row.append(el('span', { class: 'tx-num', textContent: `${k + 1}.` }));
+    const kind = el('select');
+    for (const [v, n] of [['source', 'Source'], ['text', 'Your text'], ['newline', 'New line']]) kind.append(el('option', { value: v, textContent: n }));
+    kind.value = p.source !== undefined ? 'source' : p.newline ? 'newline' : 'text';
+    kind.addEventListener('change', () => {
+      parts[k] = kind.value === 'source' ? { id: p.id, source: '' } : kind.value === 'newline' ? { id: p.id, newline: true } : { id: p.id, text: '' };
+      renderWays();
+    });
+    row.append(kind);
+    if (p.source !== undefined) {
+      const pick = sourceSelect(sourceNames, p.source, { emptyText: '— choose a source —', withCustom: false });
+      pick.addEventListener('change', () => { p.source = pick.value; update(); });
+      const now = storedLookup(p.source);
+      row.append(pick, el('span', { class: 'help val-now', textContent: p.source ? (now === undefined ? 'no data yet' : `now: ${now.replace(/\n/g, ' ↵ ')}`) : '' }));
+    } else if (p.newline) {
+      row.append(el('span', { class: 'help', textContent: '↵ the value continues on a new line' }));
+    } else {
+      const spaces = el('span', { class: 'help' });
+      const showSpaces = () => { spaces.textContent = p.text !== '' && !p.text.trim() ? (p.text === ' ' ? '(a space)' : `(${p.text.length} spaces)`) : ''; };
+      showSpaces();
+      row.append(growingBox(p.text, 'e.g. " at " or "Call back:" (Enter = new line)', (v) => { p.text = v; showSpaces(); update(); }), spaces);
+    }
+    const up = el('button', { textContent: '↑', title: 'Move up', disabled: k === 0 });
+    up.addEventListener('click', () => { [parts[k - 1], parts[k]] = [parts[k], parts[k - 1]]; renderWays(); });
+    const down = el('button', { textContent: '↓', title: 'Move down', disabled: k === parts.length - 1 });
+    down.addEventListener('click', () => { [parts[k + 1], parts[k]] = [parts[k], parts[k + 1]]; renderWays(); });
+    const del = el('button', { class: 'danger', textContent: '✕', title: 'Remove this piece' });
+    del.addEventListener('click', () => { parts.splice(k, 1); renderWays(); });
+    row.append(el('span', { class: 'tx-tools' }, [up, down, del]));
+    return row;
+  };
+
+  const wayBox = (parts, w) => {
+    const box = el('div', { class: w ? 'val-way tx-branch' : 'val-way' });
+    box.append(el('b', { textContent: w === 0 ? (st.ways.length > 1 ? 'Way 1: fill with' : 'Fill with') : `Way ${w + 1}: otherwise, while a source above has no data yet` }));
+    if (!parts.length) box.append(el('div', { class: 'help', textContent: 'No pieces yet: add a source or your own text.' }));
+    parts.forEach((p, k) => box.append(partRow(parts, p, k)));
+    const add = (text, make) => {
+      const b = el('button', { textContent: text });
+      b.addEventListener('click', () => { parts.push({ id: ++partId, ...make() }); renderWays(); });
+      return b;
+    };
+    const tools = el('div', { class: 'tx-add' }, [add('+ Source', () => ({ source: '' })), ' ', add('+ Your text', () => ({ text: '' })), ' ', add('+ New line', () => ({ newline: true }))]);
+    if (w > 0) {
+      const drop = el('button', { class: 'danger', textContent: 'Remove this way' });
+      drop.addEventListener('click', () => { st.ways.splice(w, 1); renderWays(); });
+      tools.append(' ', drop);
+    }
+    box.append(tools);
+    return box;
+  };
+
+  const renderWays = () => {
+    waysBox.textContent = '';
+    st.ways.forEach((parts, w) => waysBox.append(wayBox(parts, w)));
+    update();
+  };
+
+  const addWay = el('button', { textContent: '+ Add a fallback way' });
+  addWay.addEventListener('click', () => { st.ways.push([{ id: ++partId, source: '' }]); renderWays(); });
+
+  const save = el('button', { class: 'primary', textContent: 'Save value' });
+  save.addEventListener('click', async () => {
+    const problems = [];
+    st.ways.forEach((parts, w) => {
+      const where = st.ways.length > 1 ? `way ${w + 1}: ` : '';
+      if (!parts.length) problems.push(`${where}it has no pieces`);
+      if (parts.some((p) => p.source === '')) problems.push(`${where}choose a source for every Source piece`);
+      if (parts.some((p) => p.text !== undefined && /[{}]/.test(p.text))) problems.push(`${where}your text can't hold { or } (they mark a source)`);
+    });
+    if (problems.length) { problemsBox.textContent = 'Fix first: ' + problems.join('; ') + '.'; return; }
+    const value = Lib.waysToValue(st.ways.map((parts) => parts.filter((p) => p.text !== ''))) ;
+    const saved = valOpen;
+    valOpen = null;
+    const ok = await commit((m) => { m.targets[i].value = value; }, 'Value saved.');
+    if (!ok) { valOpen = saved; renderTables(); }
+  });
+  const cancel = el('button', { textContent: 'Cancel' });
+  cancel.addEventListener('click', () => { valOpen = null; renderTables(); });
+
+  renderWays();
+  const editor = el('div', { class: 'tx-editor' }, [
+    el('h3', { textContent: `Combine: the value for "${t.label || t.selector || 'target'}"` }),
+    el('div', { class: 'help', textContent: 'Put the value together from pieces, top to bottom: sources (what was captured) and your own text. '
+      + 'New lines are kept in a text box or an email body; a one-line box gets a space instead. '
+      + 'A fallback way is used while a source of the way above it has no data yet. The Transform runs on the result.' }),
+    waysBox,
+    el('div', { class: 'tx-add' }, addWay),
+    el('div', { class: 'tx-test' }, [el('span', { textContent: 'Result:' }), output]),
+    used,
+    el('div', { class: 'row' }, [save, cancel, problemsBox]),
+  ]);
+  return el('tr', { class: 'tx-row' }, el('td', { colSpan: 7 }, editor));
 }
 
 // ---------------------------------------------------------------- rules ("only when")
@@ -648,16 +821,16 @@ const STEP_TYPES = [
   { kind: 'extract', name: 'Extract (regex)', short: 'Extract',
     fields: [{ key: 'pattern', label: 'Pattern (group 1 is kept)', ph: '#(\\d+)', regex: true }] },
   { kind: 'replace', name: 'Replace (regex)', short: 'Replace',
-    fields: [{ key: 'pattern', label: 'Find', ph: '-', regex: true }, { key: 'replacement', label: 'Replace with', ph: '(empty = remove)' },
+    fields: [{ key: 'pattern', label: 'Find', ph: '-', regex: true }, { key: 'replacement', label: 'Replace with', ph: '(empty = remove)', lines: true },
       { key: 'flags', label: 'Flags', ph: 'g', small: true }] },
   { kind: 'split', name: 'Take one part', short: 'Part',
     fields: [{ key: 'sep', label: 'Separator', ph: '(space)', small: true }, { key: 'index', label: 'Part: 0 = first, -1 = last', ph: '0', small: true }] },
   { kind: 'date', name: 'Date format', short: 'Date',
     fields: [{ key: 'from', label: 'From', ph: 'MM/DD/YYYY' }, { key: 'to', label: 'To', ph: 'DD.MM.YYYY' }] },
   { kind: 'map', name: 'Map values', short: 'Map', map: true },
-  { kind: 'default', name: 'Default if empty', short: 'Default', fields: [{ key: 'text', label: 'Text' }] },
-  { kind: 'prefix', name: 'Add text before', short: 'Prefix', fields: [{ key: 'text', label: 'Text' }] },
-  { kind: 'suffix', name: 'Add text after', short: 'Suffix', fields: [{ key: 'text', label: 'Text' }] },
+  { kind: 'default', name: 'Default if empty', short: 'Default', fields: [{ key: 'text', label: 'Text', lines: true }] },
+  { kind: 'prefix', name: 'Add text before', short: 'Prefix', fields: [{ key: 'text', label: 'Text', lines: true }] },
+  { kind: 'suffix', name: 'Add text after', short: 'Suffix', fields: [{ key: 'text', label: 'Text', lines: true }] },
   { kind: 'if', name: 'If… then… else', short: 'If', ifStep: true },
   { kind: 'listOption', name: "Use the field's list option that fits", short: 'List option', listMatch: true },
 ];
@@ -871,7 +1044,7 @@ function transformEditorRow(t, i) {
 function stepEditor(opts) {
   const st = opts.state;
   const stepsBox = el('div');
-  const sample = el('input', { type: 'text', value: st.sample, placeholder: 'Type a sample value' });
+  const sample = growingBox(st.sample, 'Type a sample value (Enter = new line)', () => update());
   const output = el('div', { class: 'tx-out' });
   const problemsBox = el('div', { class: 'status bad' });
   const formats = (currentMapping() || {}).formats || {};
@@ -984,6 +1157,11 @@ function stepEditor(opts) {
       row.append(sel);
       const type = stepType(d.kind);
       for (const f of type.fields || []) {
+        if (f.lines) {   // text that may hold line breaks
+          const box = growingBox(d[f.key] ?? '', f.ph || 'Enter = new line', (v) => { d[f.key] = v; update(); });
+          row.append(el('label', { class: 'tx-field' }, [el('span', { textContent: f.label }), box]));
+          continue;
+        }
         const input = el('input', { type: 'text', value: d[f.key] ?? '', placeholder: f.ph || '', class: f.small ? 'small' : '' });
         if (f.regex) input.classList.toggle('invalid', !validRegex(input.value));
         input.addEventListener('input', () => {
@@ -1036,7 +1214,6 @@ function stepEditor(opts) {
     renderSteps();
   });
 
-  sample.addEventListener('input', update);
   listSample.addEventListener('input', () => { st.listSample = listSample.value; update(); });
 
   // Targets only: where the field's list items are, when FieldBridge can't find them by itself.
@@ -1099,10 +1276,12 @@ function renderTargetsTable() {
     return;
   }
   if (txOpen && txOpen.kind === 'target' && !m.targets[txOpen.index]) txOpen = null;
+  if (valOpen && !m.targets[valOpen.index]) valOpen = null;
   if (ruleOpen && ruleOpen.table === 'target' && !m.targets[ruleOpen.index]) ruleOpen = null;
   m.targets.forEach((t, i) => {
     const add = (row) => { row.dataset.key = String(i); tbody.append(row); };
     add(targetRow(t, i, names));
+    if (valOpen && valOpen.index === i) add(valueEditorRow(t, i, names));
     if (ruleOpen && ruleOpen.table === 'target' && ruleOpen.index === i) {
       add(ruleEditorRow({
         title: `Only when, for "${t.label || t.selector || 'target'}"`,

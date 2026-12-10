@@ -64,6 +64,13 @@
     .map-table .tx-test input { width: 220px; min-width: 140px; }
     .tx-out { padding: 6px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--line); min-width: 140px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; white-space: pre-wrap; }
     .tx-out.empty { color: var(--muted); }
+    .map-table textarea.grow { width: 220px; min-width: 140px; max-width: 100%; min-height: 0; height: auto; resize: vertical; overflow: hidden; font: 12px Consolas, "Cascadia Mono", monospace; background: var(--field); color: var(--fg); border: 1px solid var(--border); border-radius: 6px; padding: 5px 6px; box-sizing: border-box; }
+    .map-table .val-part textarea.grow { width: 320px; }
+    .map-table .val-part select { width: auto; min-width: 120px; }
+    .val-way { margin-top: 8px; }
+    .val-now { align-self: center; max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .combine-switch { margin-top: 4px; }
+    .map-table .combine-switch select { font-size: 12px; color: var(--muted); }
     .tx-step-wrap { border-bottom: 1px dashed var(--line); }
     .tx-step-wrap > .tx-step { border-bottom: 0; }
     .tx-if { margin: 0 0 8px 24px; display: flex; flex-direction: column; gap: 6px; }
@@ -169,7 +176,7 @@
 
   <section>
     <h2>Targets</h2>
-    <p class="help">Fields to fill in the target app, found by their label text. Pick which source fills each one, and an optional backup used when that source has no data yet. Changes save immediately, together with any edits in the JSON box below. Combined values and transforms are edited in the JSON.</p>
+    <p class="help">Fields to fill in the target app, found by their label text. Pick which source fills each one, and an optional backup used when that source has no data yet. Changes save immediately, together with any edits in the JSON box below. To put a value together from several sources and your own text (new lines included), choose <b>Combine / custom…</b> under Fill with.</p>
     <div class="table-wrap">
       <table id="targets" class="map-table">
         <thead><tr><th>Field label</th><th>Page</th><th>Fill with</th><th>Backup</th><th>Only when</th><th>Transform</th><th></th></tr></thead>

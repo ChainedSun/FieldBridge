@@ -112,7 +112,9 @@
     return el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement;
   }
 
-  const readText = (el) => normalize(el.innerText ?? el.textContent);
+  // Text with its line breaks kept (one line per line shown), extra spaces dropped in each line.
+  const normalizeLines = (s) => String(s ?? '').split(/\r?\n/).map(normalize).filter(Boolean).join('\n');
+  const readText = (el) => normalizeLines(el.innerText ?? el.textContent);
 
   // dropNotes: leave out notes, i.e. text in italics (<i>, <em>) and text in brackets "( … )".
   function readElement(el, dropNotes = false) {
@@ -374,7 +376,13 @@
       got += c;
       if (!want.startsWith(got)) return -1;
       if (got !== want) continue;
-      const end = i + 1;
+      let end = i + 1;
+      // A number sign, star or dot between the label and its separator ("Phone Number #: 555-0100",
+      // "Ref No. #: R-12"), or a number sign right before the value ("Alt Phone #555-0101").
+      const sign = text.slice(end).match(/^(?:\s*[#№*.])+(?=\s*[-–—:?=>|])/);
+      if (sign) end += sign[0].length;
+      const hash = !sign && text.slice(end).match(/^\s*[#№]\s*(?=[\p{L}\p{N}])/u);
+      if (hash) return end + hash[0].length;
       const rest = text.slice(end);
       if (rest.trim() === '' || /^\s*[-–—:?=>|]/.test(rest)) return end;
       const pieceEnd = bounds.find((b) => b >= end);
@@ -981,7 +989,7 @@
         if (el.checked !== want) el.click();
         return true;
       }
-      nativeSetValue(HTMLInputElement.prototype, el, value);
+      nativeSetValue(HTMLInputElement.prototype, el, asFilled(el, value));
     } else if (el instanceof HTMLTextAreaElement) {
       nativeSetValue(HTMLTextAreaElement.prototype, el, value);
     } else if (el instanceof HTMLSelectElement) {
@@ -1000,6 +1008,13 @@
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
+  }
+
+  // The value as the field will hold it. A one-line box drops line breaks (joining the lines with
+  // nothing), so they become spaces there; text boxes and editable boxes keep them.
+  function asFilled(el, value) {
+    const oneLine = el instanceof HTMLInputElement && !/^(checkbox|radio)$/i.test(el.type || '');
+    return oneLine ? String(value ?? '').replace(/[ \t]*\r?\n[ \t]*/g, ' ') : value;
   }
 
   function currentValueOf(el) {
@@ -1478,10 +1493,11 @@
       }
       const tv = targetValue(target, lookup, env);
       if (tv.value === null) { result.missingData.push(`${name} (needs ${tv.missing.join(', ')})`); continue; }
-      const value = tv.value;
+      let value = tv.value;
 
       const el = locateTarget(target);
       if (!el) { result.missingElement.push(name); continue; }
+      value = asFilled(el, value);
 
       const ruleChanged = lastRule.has(el) && lastRule.get(el) !== ruleId;
       if (!force) {
@@ -1769,8 +1785,8 @@
       <label class="for-target">Fill with
         <select class="fill"></select>
       </label>
-      <label class="for-target custom-row">Template <span class="help">({name} inserts a source, e.g. {patientFirst} {patientLast})</span>
-        <input class="value" autocomplete="off" spellcheck="false" placeholder="{patientFirst} {patientLast}">
+      <label class="for-target custom-row">Template <span class="help">({name} inserts a source, e.g. {patientFirst} {patientLast}; Enter = new line, Ctrl+Enter saves; piece by piece: Save + more settings…)</span>
+        <textarea class="value" rows="2" autocomplete="off" spellcheck="false" placeholder="{patientFirst} {patientLast}"></textarea>
       </label>
       <label class="for-target">Backup <span class="help">(used when the above has no data yet)</span>
         <select class="backup"></select>
@@ -1883,7 +1899,12 @@
       onWhenEdited();
     });
     for (const sel of ['.name', '.label', '.value', '.url']) {
-      $(sel).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); savePick(); } });
+      // Enter saves; in the template (which may hold new lines) Ctrl+Enter does.
+      $(sel).addEventListener('keydown', (e) => {
+        if (e.key !== 'Enter' || (sel === '.value' && !e.ctrlKey)) return;
+        e.preventDefault();
+        savePick();
+      });
     }
     $('.parent').addEventListener('click', () => {
       const p = picker.selected && picker.selected.parentElement;
@@ -2531,7 +2552,7 @@
       const target = { ...place };
       if (fill !== KEEP) {
         if (!fill) { err.textContent = 'Choose a source to fill this field with.'; $('.fill').focus(); return; }
-        const custom = fill === CUSTOM ? $('.value').value.trim() : null;
+        const custom = fill === CUSTOM ? $('.value').value.replace(/^\s+|\s+$/g, '') : null;
         if (fill === CUSTOM && !custom) { err.textContent = 'Enter the template, e.g. {patientFirst} {patientLast}.'; $('.value').focus(); return; }
         target.value = Lib.buildSimpleValue({ fill: fill === CUSTOM ? '' : fill, custom, backup: $('.backup').value });
       }

@@ -65,6 +65,8 @@
     '  { "url": "target-app.example.com", "label": "Date of Birth", "value": "{dob}", "transform": [ ... ] }',
     '  value: {name} inserts a source. "{patientFirst} {patientLast}" combines two.',
     '  A list is a backup order: ["{patientName}", "{callerName}"] uses the caller\'s name while the patient\'s is not captured.',
+    '  Your own text goes around the sources: "Call back at {phone}". "\\n" is a new line ("{name}\\n{phone}"); a one-line',
+    '  box gets a space there, a text box or an email body keeps it. In Options, "Combine / custom…" edits this piece by piece.',
     '',
     'RULES (only when): a target, click or source applies only while its rule is true.',
     '  One condition:  "when": { "question": "Are you the patient?", "selected": "No" }',
@@ -562,9 +564,40 @@
     return fill !== null ? { fill, backup } : { custom: list[0], backup };
   }
 
+  // A value as pieces, for the Combine editor: a list of ways tried in order (the first whose
+  // sources all have data is used), each a list of parts: { source: name }, { text }, { newline: true }.
+  // null when the value holds something other than text templates.
+  function valueToWays(value) {
+    const list = Array.isArray(value) ? value : (value === undefined || value === null || value === '' ? [] : [value]);
+    if (list.some((t) => typeof t !== 'string')) return null;
+    return list.map((tpl) => {
+      const parts = [];
+      const addText = (t) => t.replace(/\r/g, '').split('\n').forEach((piece, k) => {
+        if (k) parts.push({ newline: true });
+        if (piece) parts.push({ text: piece });
+      });
+      let last = 0;
+      for (const m of tpl.matchAll(PLACEHOLDER)) {
+        addText(tpl.slice(last, m.index));
+        parts.push({ source: m[1] });
+        last = m.index + m[0].length;
+      }
+      addText(tpl.slice(last));
+      return parts;
+    });
+  }
+
+  const partsToTemplate = (parts) => parts.map((p) => (p.source !== undefined ? `{${p.source}}` : p.newline ? '\n' : String(p.text ?? ''))).join('');
+
+  // Inverse of valueToWays: one way -> a template, several -> a list; empty ways are left out.
+  function waysToValue(ways) {
+    const list = ways.map(partsToTemplate).filter((t) => t !== '');
+    return list.length === 0 ? '' : list.length === 1 ? list[0] : list;
+  }
+
   // Inverse of parseSimpleValue. Returns "" when nothing is chosen.
   function buildSimpleValue({ fill = '', custom = null, backup = '' }) {
-    const main = custom !== null && custom !== undefined ? String(custom).trim() : (fill ? `{${fill}}` : '');
+    const main = custom !== null && custom !== undefined ? String(custom).replace(/^\s+|\s+$/g, '') : (fill ? `{${fill}}` : '');
     if (!main) return '';
     return backup ? [main, `{${backup}}`] : main;
   }
@@ -880,7 +913,7 @@
     clickIdentity, targetIndex, clickIndex,
     testKind, testHolds, describeTest, usesList, optionFits, LIST_COUNTS, LIST_MATCHES,
     normLabel, normalizeMapping, templateNames, renderTemplate, applyTransforms, formatDate, parseDate,
-    parseSimpleValue, buildSimpleValue, cleanWhen, whenKey, describeWhen, fieldKey, clickKind, describeClick, GUIDE,
+    parseSimpleValue, buildSimpleValue, valueToWays, waysToValue, cleanWhen, whenKey, describeWhen, fieldKey, clickKind, describeClick, GUIDE,
     condKind, cleanCond, whenConds, describeCond,
     whenTree, isGroup, whenLeaves, mapLeaves, whenHolds, explainWhen, MODE_WORDS, sourceOtherwise, sourceKind, sourcePlace, sameText, SHORTCUT_ACTIONS, keyCombo, comboAllowed,
   };
