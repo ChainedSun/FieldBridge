@@ -52,7 +52,11 @@
     '  Several labels, for wording that changes: "label": "Phone | Callback number | Call back" — the first',
     '    one found on the page is used, in the order written.',
     '  A number or bullet typed in front of a line ("1.", "a)", "•") is skipped: "1. Phone: 555-0100" works with "Phone".',
-    '  "dropNotes": true leaves out notes: text in italics and in brackets ("Follow-up (if …)" -> "Follow-up").',
+    '  "after": "call back at" instead of "label" finds the words anywhere in a line, e.g. in the sentence',
+    '    "Please call back at 555-0100 today." -> "555-0100 today." (to the end of that line; "Text between" or',
+    '    "Extract" in the target\'s transform can cut it shorter). Case, spaces and punctuation are ignored;',
+    '    several phrases with |; "occurrence": 2 takes the second place it appears.',
+  '  "dropNotes": true leaves out notes: text in italics and in brackets ("Follow-up (if …)" -> "Follow-up").',
     '  "allowEmpty": true also sends empty text (normally skipped so a loading screen does not wipe the value).',
     '  Instead of "label", a source can capture a choice (so a rule in the other browser can depend on it):',
     '    "question": "Are you the patient?"   the selected option of that radio group, e.g. "No" (or "group": "<one of its options>")',
@@ -448,10 +452,12 @@
   //   'text'     the text after a label (or in a selector)       { "label": "Patient Name" }
   //   'radio'    the selected option of a radio group             { "question": "Are you the patient?" } or { "group": "<one of its options>" }
   //   'checkbox' whether a checkbox is ticked: "ticked"/"unticked" { "checkbox": "Interpreter Needed" }
+  //   'after'    the text after a phrase anywhere in a line       { "after": "call back at" }
   function sourceKind(src) {
     if (!isObject(src)) return 'text';
     if (src.question !== undefined || src.group !== undefined) return 'radio';
     if (src.checkbox !== undefined) return 'checkbox';
+    if (src.after !== undefined) return 'after';
     return 'text';
   }
 
@@ -460,6 +466,7 @@
     switch (sourceKind(src)) {
       case 'radio': return src.question || src.group || '';
       case 'checkbox': return src.checkbox || '';
+      case 'after': return src.after || '';
       default: return src.label || src.selector || '';
     }
   }

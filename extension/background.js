@@ -85,13 +85,15 @@ async function broadcastMapping(m) {
 // The picker sends either a label or a selector; the other one is dropped so the entry stays
 // unambiguous. Options added by hand (allowEmpty, occurrence, transform) are kept.
 function placeOf(entry) {
+  if (entry.after) return { after: entry.after, ...(entry.occurrence > 1 ? { occurrence: entry.occurrence } : {}) };
   return entry.label ? { label: entry.label } : { selector: entry.selector };
 }
 
 async function upsertSource(name, source) {
   const m = await getMapping(true);
   const old = m.sources[name] || {};
-  const { label, selector, ...extra } = old;
+  const { label, selector, after, question, group, checkbox, ...extra } = old;
+  if (source.after) delete extra.occurrence;   // the picker worked out which place the words are in
   m.sources[name] = { url: source.url || '', ...placeOf(source), ...extra, url: source.url || '' };
   return saveMapping(m);
 }

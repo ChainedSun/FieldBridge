@@ -1687,22 +1687,24 @@ function sourceRow(name, s, m) {
 
 // What a source reads: the text after a label, the selected option of a radio group, or whether a
 // checkbox is ticked ("ticked" / "unticked"). Switching the kind keeps the text typed so far.
-const SOURCE_KINDS = [['text', 'Text after a label'], ['radio', 'Selected radio option'], ['checkbox', 'Checkbox (ticked / unticked)']];
+const SOURCE_KINDS = [['text', 'Text after a label'], ['after', 'Text after words anywhere in a line'], ['radio', 'Selected radio option'], ['checkbox', 'Checkbox (ticked / unticked)']];
 function sourceFindCell(name, s) {
   const kind = Lib.sourceKind(s);
   const kindSel = el('select', { title: 'What this source captures' });
   for (const [v, t] of SOURCE_KINDS) kindSel.append(el('option', { value: v, textContent: t }));
   kindSel.value = kind;
   const save = (change, msg = 'Saved.') => commit((mm) => { change(mm.sources[name]); }, msg, 'sourcesStatus');
-  const clearPlace = (src) => { for (const k of ['label', 'selector', 'question', 'group', 'checkbox']) delete src[k]; };
+  const clearPlace = (src) => { for (const k of ['label', 'selector', 'question', 'group', 'checkbox', 'after']) delete src[k]; };
   kindSel.addEventListener('change', () => {
     const text = Lib.sourcePlace(s);
     save((src) => {
       clearPlace(src);
       if (kindSel.value === 'radio') src.question = text;
       else if (kindSel.value === 'checkbox') src.checkbox = text;
+      else if (kindSel.value === 'after') src.after = text;
       else src.label = text;
     }, kindSel.value === 'radio' ? 'Saved: it now captures the selected option (e.g. "No").'
+      : kindSel.value === 'after' ? 'Saved: it now captures the text after these words, wherever they are in a line.'
       : kindSel.value === 'checkbox' ? 'Saved: it now captures "ticked" or "unticked".' : 'Saved.');
   });
 
@@ -1716,6 +1718,12 @@ function sourceFindCell(name, s) {
     by.addEventListener('change', saveRadio);
     text.addEventListener('change', saveRadio);
     parts.push(by, text);
+  } else if (kind === 'after') {
+    const text = el('input', { type: 'text', value: s.after || '', placeholder: 'Words before the value, e.g. call back at' });
+    text.title = 'Found anywhere in a line, ignoring case and punctuation: "call back at" in "Please call back at 555-0100" gives "555-0100".\n'
+      + 'The value runs to the end of that line; the target\'s Transform can cut it shorter. Several: separate them with |.';
+    text.addEventListener('change', () => save((src) => { src.after = text.value.trim(); }));
+    parts.push(text);
   } else if (kind === 'checkbox') {
     const text = el('input', { type: 'text', value: s.checkbox || '', placeholder: 'Checkbox label, e.g. Interpreter Needed' });
     text.addEventListener('change', () => save((src) => { src.checkbox = text.value.trim(); }));
@@ -1730,7 +1738,7 @@ function sourceFindCell(name, s) {
     }));
     parts.push(text);
   }
-  if (kind === 'text') {
+  if (kind === 'text' || kind === 'after') {
     // "Visit Type: Follow-up (if there is more than one reason…)" -> "Follow-up"
     const notes = el('input', { type: 'checkbox', checked: !!s.dropNotes });
     notes.addEventListener('change', () => save((src) => { if (notes.checked) src.dropNotes = true; else delete src.dropNotes; }));

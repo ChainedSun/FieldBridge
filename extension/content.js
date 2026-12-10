@@ -402,7 +402,11 @@
     const skip = markerLength(text);
     const found = labelEndIn(text.slice(skip), want, bounds.map((b) => b - skip));
     if (found < 0) return null;
-    const end = found + skip;
+    return valueFrom(pieces, found + skip, dropNotes);
+  }
+
+  // The text of a line of text from a position on (notes left out when asked), tidied.
+  function valueFrom(pieces, end, dropNotes) {
     let pos = 0;
     let value = '';
     for (const p of pieces) {
@@ -412,6 +416,64 @@
       value += p.text.slice(Math.max(0, end - start));
     }
     return cleanLineValue(value, dropNotes);
+  }
+
+  // ---------------------------------------------------------------- text after a phrase
+
+  // A phrase as a pattern that, like labels, ignores case, spaces and punctuation: "call back at"
+  // also finds "Call-back at" and "callback at". It must not start or end inside a word.
+  function phrasePattern(phrase) {
+    const chars = [...normLabel(phrase)];
+    if (!chars.length) return null;
+    return new RegExp('(?<![\\p{L}\\p{N}])' + chars.map(escapeRe).join('[^\\p{L}\\p{N}]*') + '(?![\\p{L}\\p{N}])', 'giu');
+  }
+
+  // A source { "after": "call back at" }: the words anywhere in a line of text, and the text after
+  // them to the end of that line (or the next line, when they end their line). Several phrases
+  // can be given with |, tried in order. Returns { line, value } or null when not on the page.
+  function findAfter(phrase, occurrence = 1, dropNotes = false) {
+    const nth = Math.max(1, parseInt(occurrence, 10) || 1);
+    let count = 0;
+    for (const hit of afterMatches(phrase, dropNotes)) if (++count >= nth) return hit;
+    return null;
+  }
+
+  // Every place the words appear, in page order (for the first phrase of a "|" list that is on
+  // the page): { line, seg, value }, seg = the line of text they are in.
+  function* afterMatches(phrase, dropNotes = false) {
+    for (const one of labelChoices(phrase)) {
+      let any = false;
+      const re = phrasePattern(one);
+      if (!re || !document.body) continue;
+      const want = normLabel(one);
+      const lines = new Map();   // line element -> its lines of text
+      const done = new Set();    // lines of text already looked at
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        if (!/[\p{L}\p{N}]/u.test(node.nodeValue)) continue;
+        const parent = node.parentElement;
+        if (!parent || SKIP_TAGS.has(parent.localName)) continue;
+        const line = parent.closest(LINE) || parent;
+        if (!lines.has(line)) lines.set(line, isVisible(line) ? lineSegments(line) : []);
+        const segs = lines.get(line);
+        const k = segs.findIndex((seg) => seg.some((p) => p.node === node));
+        if (k < 0 || done.has(segs[k])) continue;
+        done.add(segs[k]);
+        const text = segs[k].map((p) => p.text).join('');
+        if (!normLabel(text).includes(want)) continue;
+        for (const m of text.matchAll(re)) {
+          any = true;
+          let value = valueFrom(segs[k], m.index + m[0].length, dropNotes).replace(/^[#№]\s*/, '');
+          const next = segs[k + 1];
+          if (!value && next && !looksLikeLabelLine(next)) {
+            value = cleanLineValue(next.filter((p) => !(dropNotes && p.note)).map((p) => p.text).join(''), dropNotes);
+          }
+          yield { line, seg: segs[k], value };
+        }
+      }
+      if (any) return;
+    }
   }
 
   // A line of text that looks like another "Label: value" line (not a value of its own).
@@ -501,6 +563,41 @@
     const prev = k > 0 ? textOf(segs[k - 1]) : '';
     if (prev && prev.length <= 60 && /[:?\-–—]$/.test(prev)) return prev.replace(/[\s:\-–—=>]+$/, '');
     return null;
+  }
+
+  // For a click in the middle of a sentence ("Please call back at 555-0100"): the last few words
+  // before the clicked word ("call back at"), to use as the words a source captures the text after.
+  function phraseBeforePoint(pt) {
+    if (!pt || typeof document.caretRangeFromPoint !== 'function') return null;
+    const r = document.caretRangeFromPoint(pt.x, pt.y);
+    const node = r && r.startContainer;
+    if (!node || node.nodeType !== Node.TEXT_NODE || !node.parentElement) return null;
+    const line = node.parentElement.closest(LINE) || node.parentElement;
+    const inPiece = (p) => p.node === node && r.startOffset >= p.at && r.startOffset <= p.at + p.text.length;
+    const seg = lineSegments(line).find((sg) => sg.some(inPiece));
+    if (!seg) return null;
+    let before = '';
+    for (const p of seg) {
+      if (inPiece(p)) { before += p.text.slice(0, r.startOffset - p.at); break; }
+      before += p.text;
+    }
+    const words = before.replace(/\S+$/, '').match(/[\p{L}\p{N}][\p{L}\p{N}'’]*/gu);
+    return words ? words.slice(-3).join(' ') : null;
+  }
+
+  // Words-anywhere sources in the picker: the place the words appear in the line that was clicked
+  // (else the first place), with its count ("occurrence") when it is not the first.
+  function pickedAfter(phrase) {
+    const node = picker.clickNode;
+    let n = 0;
+    let first = null;
+    for (const hit of afterMatches(phrase)) {
+      n++;
+      if (!first) first = { ...hit, occurrence: 1 };
+      if (node && hit.seg.some((p) => p.node === node || (p.node && node.contains && node.contains(p.node)))) return { ...hit, occurrence: n };
+      if (n >= 200) break;
+    }
+    return first;
   }
 
   function labelBefore(el) {
@@ -950,6 +1047,11 @@
       case 'checkbox': {
         const box = findCheckbox(src.checkbox);
         return box ? (isSelected(box) ? 'ticked' : 'unticked') : undefined;
+      }
+      case 'after': {
+        const found = findAfter(src.after, src.occurrence, !!src.dropNotes);
+        if (!found) return undefined;
+        return found.value === '' && !src.allowEmpty ? null : found.value;
       }
       default: {
         const el = locateSource(src);
@@ -1700,6 +1802,8 @@
     .ck-row-option { margin-bottom: 8px; }
     .when-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; }
     .when-row input { margin-top: 0; }
+    .tick-row { display: flex; gap: 6px; align-items: baseline; }
+    .tick-row input { display: inline-block; width: auto; margin: 0; }
     .when-state.good { color: #18794e; }
     .when-state.bad { color: #c62828; }
     .lookup { margin: 2px 0 8px; font-size: 12px; }
@@ -1781,6 +1885,7 @@
       <label class="for-label">Label text <span class="help">(matched ignoring case, spaces and punctuation; for a source, several labels can be given as Phone | Callback)</span>
         <input class="label" autocomplete="off" spellcheck="false" placeholder="e.g. First and Last Name">
       </label>
+      <label class="for-source tick-row"><input type="checkbox" class="anywhere"> The words can be anywhere in a line <span class="help">(captures the text after them, e.g. "call back at" in "Please call back at 555-0100")</span></label>
       <div class="lookup"></div>
       <label class="for-target">Fill with
         <select class="fill"></select>
@@ -1876,6 +1981,7 @@
 
     $('.selector').addEventListener('input', updateLookup);
     $('.label').addEventListener('input', updateLookup);
+    $('.anywhere').addEventListener('change', updateLookup);
     $('.name').addEventListener('input', updateNote);
     $('.value').addEventListener('input', updateNote);
     $('.fill').addEventListener('change', onFillChanged);
@@ -2296,8 +2402,20 @@
     }
     const point = picker.clickPoint;
     picker.clickPoint = null;   // only the first selection (not "Parent") uses the clicked spot
-    const guess = picker.mode === 'source' ? (labelAtPoint(point) || labelBefore(el)) : labelOfField(el);
+    if (point && typeof document.caretRangeFromPoint === 'function') {
+      const r = document.caretRangeFromPoint(point.x, point.y);
+      picker.clickNode = r ? r.startContainer : null;
+    }
+    let guess = picker.mode === 'source' ? labelAtPoint(point) : labelOfField(el);
+    let anywhere = false;
+    if (!guess && picker.mode === 'source') {
+      // Mid-sentence: the words before the click, found anywhere in a line.
+      guess = phraseBeforePoint(point);
+      anywhere = !!guess;
+      if (!guess) guess = labelBefore(el);
+    }
     $('.label').value = guess ? tidyLabel(guess) : '';
+    $('.anywhere').checked = anywhere;
     if (picker.mode === 'target') setupValueControls();
     updateLookup();
   }
@@ -2383,7 +2501,14 @@
 
     let found = null;
     let how = '';
-    if (label) {
+    const anywhere = isSource && $('.anywhere').checked;
+    let afterValue = null;
+    if (label && anywhere) {
+      const hit = pickedAfter(label);
+      found = hit ? hit.line : null;
+      afterValue = hit ? hit.value : null;
+      how = 'phrase';
+    } else if (label) {
       found = isSource ? findSourceByLabel(label) : findTargetByLabel(label);
       how = 'label';
     } else if (sel) {
@@ -2397,14 +2522,14 @@
       lookup.textContent = 'Enter label text (or a selector).';
       lookup.className = 'lookup bad';
     } else if (!found) {
-      if (how === 'label' || safeQueryAll(sel)) {
-        lookup.textContent = how === 'label'
-          ? `No visible ${isSource ? 'value' : 'field'} found for this label.`
+      if (how === 'label' || how === 'phrase' || safeQueryAll(sel)) {
+        lookup.textContent = how === 'phrase' ? 'These words are not in any line of this page.'
+          : how === 'label' ? `No visible ${isSource ? 'value' : 'field'} found for this label.`
           : 'The selector matches nothing.';
         lookup.className = 'lookup bad';
       }
-    } else if (found === picker.selected || (lineLabels.has(found) && found.contains(picker.selected))) {
-      lookup.textContent = `The ${how} finds this element.`;
+    } else if (found === picker.selected || ((lineLabels.has(found) || how === 'phrase') && found.contains(picker.selected))) {
+      lookup.textContent = how === 'phrase' ? 'These words find this line.' : `The ${how} finds this element.`;
       lookup.className = 'lookup good';
     } else {
       lookup.textContent = `The ${how} finds a different element (shown in orange).`;
@@ -2412,11 +2537,11 @@
     }
 
     picker.shown = found || picker.selected;
-    const sameLine = found && lineLabels.has(found) && found.contains(picker.selected);
+    const sameLine = found && (lineLabels.has(found) || how === 'phrase') && found.contains(picker.selected);
     placeBox(picker.shown, found && found !== picker.selected && !sameLine ? 'other' : null);
     $('.box').classList.add('picked');
     const shownEl = found || picker.selected;
-    $('.preview').textContent = shownEl ? ((found && how === 'label' ? sourceText(shownEl, { label }) : readElement(shownEl)) || '(empty)') : '';
+    $('.preview').textContent = shownEl ? ((how === 'phrase' && found ? afterValue : found && how === 'label' ? sourceText(shownEl, { label }) : readElement(shownEl)) || '(empty)') : '';
     updateNote();
   }
 
@@ -2534,13 +2659,16 @@
     const url = $('.url').value.trim();
     const err = $('.err');
 
+    const anywhere = isSource && $('.anywhere').checked;
+    const picked = anywhere && label ? pickedAfter(label) : null;
     const located = label
-      ? (isSource ? findSourceByLabel(label) : findTargetByLabel(label))
+      ? (anywhere ? picked : isSource ? findSourceByLabel(label) : findTargetByLabel(label))
       : (selector ? safeQuery(selector) : null);
     if (!label && !selector) { err.textContent = 'Enter label text or a selector.'; return; }
-    if (!located) { err.textContent = `The ${label ? 'label' : 'selector'} finds nothing on this page.`; return; }
+    if (anywhere && !label) { err.textContent = 'Enter the words that come before the value.'; return; }
+    if (!located) { err.textContent = anywhere ? 'These words are not in any line of this page.' : `The ${label ? 'label' : 'selector'} finds nothing on this page.`; return; }
 
-    const place = label ? { url, label } : { url, selector };
+    const place = anywhere ? { url, after: label, ...(picked.occurrence > 1 ? { occurrence: picked.occurrence } : {}) } : label ? { url, label } : { url, selector };
     let msg;
     if (isSource) {
       const name = $('.name').value.trim();
