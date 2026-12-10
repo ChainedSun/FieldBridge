@@ -247,7 +247,7 @@
   function fieldAfter(el) {
     let box = el.parentElement;
     for (let i = 0; box && i < 4; i++, box = box.parentElement) {
-      for (const f of box.querySelectorAll(FILLABLE)) {
+      for (const f of box.querySelectorAll(TARGETABLE)) {
         if ((el.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING) && isVisible(f)) return f;
       }
     }
@@ -257,10 +257,51 @@
   function controlOfLabel(lab) {
     if (lab.control) return lab.control;
     if (lab.htmlFor) {
+      // <label for> can name the field's box rather than the field (PrimeNG: <p-select id="Location">)
       const byId = document.getElementById(lab.htmlFor);
-      if (byId) return byId;
+      const inner = byId && controlIn(byId);
+      if (inner) return inner;
     }
-    return fieldAfter(lab);
+    return fieldBeside(lab) || fieldAfter(lab);
+  }
+
+  // A dropdown that is not a form field: an element with role="combobox" (PrimeNG's p-select,
+  // and others) that opens a list of options to click.
+  const COMBO = '[role="combobox"]:not(input):not(textarea):not(select)';
+  const TARGETABLE = FILLABLE + ', ' + COMBO;
+  const isCombo = (el) => el instanceof Element && safeMatches(el, COMBO);
+
+  // The element itself when it can be filled, else the first field inside it.
+  function controlIn(el) {
+    if (safeMatches(el, TARGETABLE)) return el;
+    return [...el.querySelectorAll(TARGETABLE)].find(isVisible) || null;
+  }
+
+  // The one field in a small box that holds just this label and that field, in either order
+  // (a "float label" comes after its field). null when the box holds more labels or fields.
+  function fieldBeside(lab) {
+    let box = lab.parentElement;
+    for (let i = 0; box && i < 2; i++, box = box.parentElement) {
+      if (box.querySelectorAll('label').length > 1) return null;
+      const inside = [...box.querySelectorAll(TARGETABLE)].filter(isVisible);
+      if (inside.length === 1) return inside[0];
+      if (inside.length > 1) return null;
+    }
+    return null;
+  }
+
+  // The label of a field the same way, from the field's side: one <label> in a small box with it.
+  function labelBeside(el) {
+    let box = el.parentElement;
+    for (let i = 0; box && i < 3; i++, box = box.parentElement) {
+      const labels = box.querySelectorAll('label');
+      if (labels.length > 1) return null;
+      if (labels.length === 1) {
+        const fields = [...box.querySelectorAll(TARGETABLE)].filter(isVisible);
+        return fields.length === 1 ? labels[0] : null;
+      }
+    }
+    return null;
   }
 
   // Target field by label text: <label> elements first, then aria-label / placeholder / title /
@@ -285,8 +326,12 @@
       return ++count >= nth;
     };
 
-    for (const lab of document.querySelectorAll('label')) {
-      if (normLabel(lab.textContent) !== want) continue;
+    // Labels with exactly this text first, then labels that start with it and go on after a
+    // separator: "Chief Complaint - 23/32" (a live character count) for "Chief Complaint".
+    const labels = [...document.querySelectorAll('label')];
+    const exact = labels.filter((lab) => normLabel(lab.textContent) === want);
+    const longer = labels.filter((lab) => !exact.includes(lab) && labelEndIn(lab.textContent, want) >= 0);
+    for (const lab of [...exact, ...longer]) {
       const ctl = controlOfLabel(lab);
       if (take(ctl)) return ctl;
     }
@@ -746,12 +791,24 @@
 
   function labelOfField(el) {
     if (el.labels && el.labels.length) return readText(el.labels[0]);
-    const aria = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title');
+    // A <label for> naming the field's box (PrimeNG: <label for="Pathway"> on <p-autocomplete id="Pathway">)
+    for (let a = el, i = 0; a && a !== document.body && i < 4; i++, a = a.parentElement) {
+      const l = a.id && document.querySelector(`label[for="${CSS.escape(a.id)}"]`);
+      if (l && readText(l)) return readText(l);
+    }
+    const beside = labelBeside(el);
+    if (beside && readText(beside)) return readText(beside);
+    const ids = el.getAttribute('aria-labelledby');
+    const byIds = ids && normalize(ids.split(/\s+/).map((id) => document.getElementById(id)?.textContent || '').join(' '));
+    if (byIds) return byIds;
+    // On a dropdown that is not a form field, aria-label is often the option shown, not its name.
+    const aria = (isCombo(el) ? null : el.getAttribute('aria-label')) || el.getAttribute('placeholder') || el.getAttribute('title');
     if (aria) return normalize(aria);
     return labelBefore(el);
   }
 
-  const tidyLabel = (s) => normalize(s).replace(/\s*[:：]\s*$/, '');
+  // A label as typed into the panel: without a trailing ":" or a live character count ("- 23/32").
+  const tidyLabel = (s) => normalize(s).replace(/\s*[-–—(]?\s*\d+\s*\/\s*\d+\s*\)?\s*$/, '').replace(/\s*[:：]\s*$/, '');
 
   // ---------------------------------------------------------------- radio groups (rules)
 
@@ -1196,6 +1253,7 @@
         return true;
       }
       nativeSetValue(HTMLInputElement.prototype, el, asFilled(el, value));
+      if (isSuggestBox(el)) return typeAndChoose(el, value);
     } else if (el instanceof HTMLTextAreaElement) {
       nativeSetValue(HTMLTextAreaElement.prototype, el, value);
     } else if (el instanceof HTMLSelectElement) {
@@ -1203,6 +1261,8 @@
       const opt = opts.find((o) => o.value === value) || opts.find((o) => normLabel(o.text) === normLabel(value));
       if (!opt) return false;
       nativeSetValue(HTMLSelectElement.prototype, el, opt.value);
+    } else if (isCombo(el)) {
+      return chooseInCombo(el, value);
     } else if (el.isContentEditable) {
       return setEditableText(el, value);
     } else {
@@ -1213,6 +1273,123 @@
 
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  // ---------------------------------------------------------------- dropdowns that are not <select>
+
+  const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+  async function waitFor(fn, ms = 1500) {
+    const until = Date.now() + ms;
+    for (;;) {
+      const v = fn();
+      if (v) return v;
+      if (Date.now() > until) return null;
+      await pause(60);
+    }
+  }
+
+  // A press the way a mouse does it (some widgets open on mousedown, others on click).
+  function press(el) {
+    const r = el.getBoundingClientRect();
+    const at = { bubbles: true, cancelable: true, composed: true, clientX: r.left + Math.min(10, r.width / 2), clientY: r.top + r.height / 2, button: 0 };
+    el.dispatchEvent(new PointerEvent('pointerdown', at));
+    el.dispatchEvent(new MouseEvent('mousedown', at));
+    el.dispatchEvent(new PointerEvent('pointerup', at));
+    el.dispatchEvent(new MouseEvent('mouseup', at));
+    el.dispatchEvent(new MouseEvent('click', at));
+  }
+
+  // The options of the list this field opened: its aria-controls list, else the options shown now.
+  function shownOptions(el) {
+    const ids = (el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '').split(/\s+/).filter(Boolean);
+    for (const id of ids) {
+      const box = document.getElementById(id);
+      const opts = box && [...box.querySelectorAll('[role="option"]')].filter(isVisible);
+      if (opts && opts.length) return opts;
+    }
+    const opts = [...document.querySelectorAll('[role="option"]')].filter((o) => isVisible(o) && !el.contains(o));
+    return opts.length ? opts : null;
+  }
+
+  // The option for a value: the same text (ignoring case, spaces and punctuation), else the only
+  // one that starts with it, else the only one that contains it.
+  function optionFor(opts, value) {
+    const want = normLabel(value);
+    const name = (o) => normLabel(o.getAttribute('aria-label') || o.textContent);
+    const exact = opts.find((o) => name(o) === want);
+    if (exact) return exact;
+    for (const test of [(n) => n.startsWith(want), (n) => n.includes(want)]) {
+      const some = opts.filter((o) => test(name(o)));
+      if (some.length === 1) return some[0];
+    }
+    return null;
+  }
+
+  // The search box of an open list (PrimeNG's filter), if it has one.
+  function listSearchBox(opt, field) {
+    for (let box = opt.parentElement, i = 0; box && box !== document.body && i < 5; i++, box = box.parentElement) {
+      const input = [...box.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')].find((x) => x !== field && isVisible(x));
+      if (input) return input;
+    }
+    return null;
+  }
+
+  function closeList(el) {
+    for (const t of [document.activeElement, el]) {
+      if (t) t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    }
+  }
+
+  // A dropdown that is not a <select> (role="combobox" on a span or div): open it, type into its
+  // search box when the option isn't shown, click the option. Clearing is left alone.
+  async function chooseInCombo(el, value) {
+    if (!normLabel(value)) return false;
+    if (normLabel(currentValueOf(el)) === normLabel(value)) return true;
+    if (el.getAttribute('aria-disabled') === 'true' || el.closest('[disabled], .p-disabled')) return false;
+    const prevFocus = document.activeElement;
+    press(el);
+    let opts = await waitFor(() => shownOptions(el));
+    if (!opts) { closeList(el); return false; }
+    let opt = optionFor(opts, value);
+    if (!opt) {
+      const search = listSearchBox(opts[0], el);
+      if (search) {
+        nativeSetValue(HTMLInputElement.prototype, search, value);
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+        await pause(150);
+        opts = await waitFor(() => shownOptions(el));
+        opt = opts && optionFor(opts, value);
+      }
+    }
+    if (!opt) {
+      console.warn(`[FieldBridge] "${value}" is not one of the dropdown's options.`, el);
+      closeList(el);
+      return false;
+    }
+    opt.scrollIntoView({ block: 'nearest' });
+    press(opt);
+    await pause(80);
+    if (prevFocus && prevFocus !== document.activeElement && typeof prevFocus.focus === 'function') prevFocus.focus({ preventScroll: true });
+    return normLabel(currentValueOf(el)) === normLabel(value) || !shownOptions(el);
+  }
+
+  // A text box that suggests choices while typing (aria-autocomplete, e.g. PrimeNG's p-autocomplete).
+  const isSuggestBox = (el) => /^(list|both)$/i.test(el.getAttribute('aria-autocomplete') || '');
+
+  // Type the value, then click the suggestion that matches it (typed text alone is often not
+  // taken as a choice). When no suggestion matches, the typed text stays.
+  async function typeAndChoose(el, value) {
+    if (!String(value).trim()) return true;   // cleared: nothing to choose
+    const prevFocus = document.activeElement;
+    el.focus({ preventScroll: true });
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    const opts = await waitFor(() => shownOptions(el), 1200);
+    const opt = opts && optionFor(opts, value);
+    if (opt) { opt.scrollIntoView({ block: 'nearest' }); press(opt); await pause(80); } else if (opts) closeList(el);
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (prevFocus && prevFocus !== el && typeof prevFocus.focus === 'function') prevFocus.focus({ preventScroll: true });
+    else el.blur();
     return true;
   }
 
@@ -1227,6 +1404,7 @@
     if (el instanceof HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) return String(el.checked);
     if (isFormField(el)) return el.value;
     if (el.isContentEditable) return editableText(el);
+    if (isCombo(el)) return normalize(el.textContent);
     return el.textContent;
   }
 
@@ -1712,7 +1890,7 @@
         if (currentValueOf(el) === value) { lastFilled.set(el, value); lastRule.set(el, ruleId); result.unchanged.push(name); continue; }
       }
 
-      if (setFieldValue(el, value)) {
+      if (await setFieldValue(el, value)) {
         lastFilled.set(el, value);
         lastRule.set(el, ruleId);
         result.filled.push(name);
@@ -1868,13 +2046,19 @@
   }
 
   function resolveFillable(el) {
-    if (safeMatches(el, FILLABLE)) return el;
-    const up = el.closest(FILLABLE);
+    if (safeMatches(el, TARGETABLE)) return el;
+    const up = el.closest(TARGETABLE);
     if (up) return up;
-    const inside = el.querySelectorAll(FILLABLE);
+    const inside = el.querySelectorAll(TARGETABLE);
     if (inside.length === 1) return inside[0];
     const label = el.closest('label');
-    if (label && label.control) return label.control;
+    if (label) { const ctl = controlOfLabel(label); if (ctl) return ctl; }
+    // A dropdown's arrow or another part of a field's box: the one field in that box.
+    for (let box = el.parentElement, i = 0; box && i < 2; i++, box = box.parentElement) {
+      const fields = [...box.querySelectorAll(TARGETABLE)].filter(isVisible);
+      if (fields.length === 1) return fields[0];
+      if (fields.length > 1) break;
+    }
     return el;
   }
 

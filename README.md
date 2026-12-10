@@ -52,6 +52,8 @@ After the label must come `-`, `:` or `?`, or the value in its own element (`For
 
 **Several labels for one source or target:** when the wording changes from email to email, list them separated by `|`, e.g. `Phone | Callback number | Call back`. The first one found on the page is used, in the order written. Targets take the same, e.g. `Subject | Add a subject`.
 
+**Forms built from custom dropdowns (Angular/PrimeNG and similar):** a label written after its field ("float labels") or naming the field's box still finds the field, and a live character count in the label ("Chief Complaint - 23/32") is left out, so `Chief Complaint` finds it. A dropdown that is not a real `<select>` (a `role="combobox"` box) is filled by opening it and clicking the option with the same text; if the list has a search box, the value is typed there first. A text box that offers suggestions while you type gets the value typed in and the matching suggestion clicked, so the page takes it as a choice. A value that is not one of the options is reported as failed and the field is left alone.
+
 **Numbered and bulleted lines:** a number or bullet typed in front of a line (`1.`, `2)`, `a)`, `•`, `-`, as in lists pasted from Word into an email) is skipped, so `1. Phone: 555-0100` works with the label `Phone`. Real numbered lists (`<ol>`) work the same way.
 
 **Instructions next to the form they fill:** when a page shows instructions ("Location: Maple Ridge" in a list) beside the form's own **Location** field, a source labelled `Location` reads the instructions, not the form field, while that field is empty or holds what FieldBridge filled in. A form field with its own value (a read-only field in a source app) is still read as before.
