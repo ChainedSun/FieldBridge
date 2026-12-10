@@ -10,7 +10,7 @@
 //     "orderNo":      { "url": "source-host", "selector": "#header > h3" }
 //   },
 //   "targets": [                       // fields to fill, each built from a template
-//     { "url": "patientsync-host", "label": "First and Last Name",
+//     { "url": "target-host", "label": "First and Last Name",
 //       "value": ["{patientFirst} {patientLast}", "{callerName}"],   // first complete one wins
 //       "transform": ["trim", "title"] }                              // applied when filling
 //   ]
@@ -47,6 +47,10 @@
     '      <li>Callback Number- <b>555-0100</b></li>                 label "Callback Number" -> "555-0100"',
     '      <li>Upcoming appointment?<ul><li><b>No</b></li></ul></li> label "Upcoming appointment?" -> "No"',
     '    After the label comes "-", ":", "?" (or the value starts in the next element). Nested lists are left out.',
+    '    The value ends at the end of its line of text (a <br> or a new block), so an email body of',
+    '    "Phone: 555-0100<br>Name: Jane Doe" lines works; a label alone on its line takes the next line.',
+    '  Several labels, for wording that changes: "label": "Phone | Callback number | Call back" — the first',
+    '    one found on the page is used, in the order written.',
     '  "dropNotes": true leaves out notes: text in italics and in brackets ("Follow-up (if …)" -> "Follow-up").',
     '  "allowEmpty": true also sends empty text (normally skipped so a loading screen does not wipe the value).',
     '  Instead of "label", a source can capture a choice (so a rule in the other browser can depend on it):',
@@ -57,7 +61,7 @@
     '      left out = keep the last captured value;  "clear" = store empty text;  { "set": "n/a" } = store that text.',
     '',
     'TARGETS: fields to fill, found by their label.',
-    '  { "url": "patientsync.example.com", "label": "Date of Birth", "value": "{dob}", "transform": [ ... ] }',
+    '  { "url": "target-app.example.com", "label": "Date of Birth", "value": "{dob}", "transform": [ ... ] }',
     '  value: {name} inserts a source. "{patientFirst} {patientLast}" combines two.',
     '  A list is a backup order: ["{patientName}", "{callerName}"] uses the caller\'s name while the patient\'s is not captured.',
     '',

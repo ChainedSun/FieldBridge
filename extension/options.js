@@ -1542,8 +1542,9 @@ function sourceFindCell(name, s) {
     text.addEventListener('change', () => save((src) => { src.checkbox = text.value.trim(); }));
     parts.push(text);
   } else {
-    const text = el('input', { type: 'text', value: s.label || '', placeholder: s.selector ? 'Label text (selector in use)' : 'Label text' });
-    if (s.selector && !s.label) text.title = `Selector: ${s.selector}`;
+    const text = el('input', { type: 'text', value: s.label || '', placeholder: s.selector ? 'Label text (selector in use)' : 'Label, or several: Phone | Callback' });
+    text.title = (s.selector && !s.label ? `Selector: ${s.selector}\n` : '')
+      + 'Several labels: separate them with | (Phone | Callback number). The first one found on the page is used, in this order.';
     text.addEventListener('change', () => save((src) => {
       const v = text.value.trim();
       if (v) src.label = v; else delete src.label;

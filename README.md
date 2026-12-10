@@ -48,6 +48,10 @@ You can write the mapping by hand (Options → Mapping), or let the picker add e
 
 After the label must come `-`, `:` or `?`, or the value in its own element (`Form Name <b>…</b>`). So the label `Patient` does not catch the line `Patient Name- …`. A label that stands on its own (a cell or a `<label>`) is still found first. **Pick source** works on lists too: click the value and the panel suggests the text in front of it (or the question above it) as the label.
 
+**Emails (Outlook in the browser) and other text blocks:** a value ends at the end of its line of text, so a message body made of lines like `Phone: 555-0100` (separated by line breaks, one paragraph per line, or plain text) works with the label alone: `Phone` gives `555-0100`, not the rest of the email. When the label is alone on its line (`Pharmacy:`) the value is the next line, unless that line is another `Label:` line. Clicking a value with **Pick source** suggests the label from that same line.
+
+**Several labels for one source:** when the wording changes from email to email, list them separated by `|`, e.g. `Phone | Callback number | Call back`. The first one found on the page is used, in the order written.
+
 **Leave out notes (italics, brackets):** a tick box per text source. It drops text in italics and in brackets from the value, e.g. `Visit Type: Follow-up (if there is more than one reason…)` gives `Follow-up`, and `Form Name Select GENERAL …` (with *Select* in italics) gives `GENERAL …`.
 
 **Sources that capture a choice:** in **Options → Sources**, the **Captures** column chooses what a source reads:
@@ -201,17 +205,17 @@ The popup shows the current page and updates by itself every few seconds while i
     "dob":          { "url": "source-app.example.com", "label": "DOB" }
   },
   "targets": [
-    { "url": "patientsync.example.com", "label": "First and Last Name",
+    { "url": "target-app.example.com", "label": "First and Last Name",
       "value": ["{patientFirst} {patientLast}", "{callerName}"], "transform": ["title"] },
-    { "url": "patientsync.example.com", "label": "Date of Birth", "value": "{dob}",
+    { "url": "target-app.example.com", "label": "Date of Birth", "value": "{dob}",
       "transform": [{ "date": { "from": "MM/DD/YYYY", "to": "DD.MM.YYYY" } }] },
-    { "url": "patientsync.example.com", "label": "Relationship", "value": "{relationship}",
+    { "url": "target-app.example.com", "label": "Relationship", "value": "{relationship}",
       "when": { "question": "Are you the patient?", "selected": "No" } }
   ],
   "clicks": [
-    { "url": "patientsync.example.com", "question": "Are you the patient?", "option": "Yes" },
-    { "url": "patientsync.example.com", "button": "Check Account Alerts", "onlyIfText": "✗" },
-    { "url": "patientsync.example.com", "checkbox": "None of the above", "state": "ticked" }
+    { "url": "target-app.example.com", "question": "Are you the patient?", "option": "Yes" },
+    { "url": "target-app.example.com", "button": "Check Account Alerts", "onlyIfText": "✗" },
+    { "url": "target-app.example.com", "checkbox": "None of the above", "state": "ticked" }
   ],
   "formats": {
     "name": ["trim", "title"]

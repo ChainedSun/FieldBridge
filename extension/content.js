@@ -230,6 +230,7 @@
   // (looking at following siblings, then the parents' following siblings).
   function valueAfterLabel(lab) {
     if (lab.localName === 'label' && lab.control) return lab.control;
+    if (textFollowsOnLine(lab)) return null;   // the value is plain text on the same line: read the line
     let el = lab;
     for (let i = 0; el && el !== document.body && i < 4; i++, el = el.parentElement) {
       for (let sib = el.nextElementSibling; sib; sib = sib.nextElementSibling) {
@@ -243,7 +244,19 @@
 
   // A label element on its own (a cell, a <label>, a <span>) comes first; failing that, a label at
   // the start of a line of a list or text block: "Callback Number- 555-0100".
+  // Several labels can be given, separated by "|" (Phone | Callback number): the first one found
+  // on the page is used, in the order written.
+  const labelChoices = (label) => String(label ?? '').split('|').map((s) => s.trim()).filter(Boolean);
+
   function findSourceByLabel(label, occurrence = 1) {
+    const choices = labelChoices(label);
+    if (choices.length > 1) {
+      for (const one of choices) {
+        const found = findSourceByLabel(one, occurrence);
+        if (found) return found;
+      }
+      return null;
+    }
     const want = normLabel(label);
     if (!want) return null;
     const nth = Math.max(1, parseInt(occurrence, 10) || 1);
@@ -269,21 +282,65 @@
   const NESTED_LIST = 'ul, ol, table';
   const lineLabels = new WeakMap();   // line element -> the label (normalized) it was found by
 
-  // The text of a line in order, without its nested lists: [{ text, note }], note = inside <i>/<em>.
+  // Elements that start a new line of text (an email body is often one <div> of <br> lines, or
+  // one <div> / <p> per line).
+  const BLOCK_TAGS = new Set(['div', 'p', 'li', 'tr', 'td', 'th', 'dd', 'dt', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'blockquote', 'pre', 'section', 'article', 'header', 'footer', 'hr', 'table', 'tbody']);
+  const keepsNewlines = (el) => {
+    try { return /^pre/.test(getComputedStyle(el).whiteSpace); } catch { return false; }
+  };
+
+  // The text of a line in order, without its nested lists: [{ text, note }] with { brk: true }
+  // where a new line starts (<br>, a block element, or a newline in preformatted text);
+  // note = inside <i>/<em>.
   function linePieces(line) {
     const out = [];
-    const walk = (node, note) => {
+    const walk = (node, note, pre) => {
       for (const ch of node.childNodes) {
-        if (ch.nodeType === Node.TEXT_NODE) { out.push({ text: ch.nodeValue, note }); continue; }
+        if (ch.nodeType === Node.TEXT_NODE) {
+          if (!pre || !ch.nodeValue.includes('\n')) { out.push({ text: ch.nodeValue, note, node: ch, at: 0 }); continue; }
+          let at = 0;
+          ch.nodeValue.split('\n').forEach((part, k) => {
+            if (k) out.push({ brk: true });
+            out.push({ text: part, note, node: ch, at });
+            at += part.length + 1;
+          });
+          continue;
+        }
         if (ch.nodeType !== Node.ELEMENT_NODE) continue;
         const tag = ch.localName;
         if (SKIP_TAGS.has(tag) || ch.matches(NESTED_LIST)) continue;
-        if (tag === 'br') { out.push({ text: ' ', note }); continue; }
-        walk(ch, note || tag === 'i' || tag === 'em');
+        if (tag === 'br') { out.push({ brk: true }); continue; }
+        const block = BLOCK_TAGS.has(tag);
+        if (block) out.push({ brk: true });
+        walk(ch, note || tag === 'i' || tag === 'em', pre || keepsNewlines(ch));
+        if (block) out.push({ brk: true });
       }
     };
-    walk(line, false);
+    walk(line, false, keepsNewlines(line));
     return out;
+  }
+
+  // The line's pieces split into its lines of text (empty lines left out).
+  function lineSegments(line) {
+    const segs = [[]];
+    for (const p of linePieces(line)) {
+      if (p.brk) { if (segs[segs.length - 1].length) segs.push([]); } else segs[segs.length - 1].push(p);
+    }
+    return segs.filter((seg) => seg.some((p) => p.text.trim()));
+  }
+
+  // Is there text right after this element on its own line ("<b>Phone:</b> 555-0100<br>")?
+  function textFollowsOnLine(el) {
+    for (let n = el.nextSibling; n; n = n.nextSibling) {
+      if (n.nodeType === Node.TEXT_NODE) {
+        if (n.nodeValue.trim()) return !/^[\s\-–—:?=>|]*$/.test(n.nodeValue);
+        continue;
+      }
+      if (n.nodeType !== Node.ELEMENT_NODE) continue;
+      return false;   // the next element: the usual label-then-value-element case
+    }
+    return false;
   }
 
   // Where the label ends in a text that starts with it (ignoring case, spaces and punctuation, like
@@ -309,8 +366,9 @@
 
   // The value of a line: the text after its label (without nested lists); if that is empty, the
   // first line of its nested list. null when the line does not start with the label.
-  function lineValue(line, want, dropNotes) {
-    const pieces = linePieces(line);
+  // The text after the label when this line of text starts with it, else null. The value stops
+  // at the end of that line of text.
+  function segmentValue(pieces, want, dropNotes) {
     const bounds = [];
     pieces.reduce((at, p) => { bounds.push(at + p.text.length); return at + p.text.length; }, 0);
     const end = labelEndIn(pieces.map((p) => p.text).join(''), want, bounds);
@@ -323,8 +381,23 @@
       if (pos <= end || (dropNotes && p.note)) continue;
       value += p.text.slice(Math.max(0, end - start));
     }
-    value = cleanLineValue(value, dropNotes);
+    return cleanLineValue(value, dropNotes);
+  }
+
+  // A line of text that looks like another "Label: value" line (not a value of its own).
+  const looksLikeLabelLine = (seg) => /^[^:]{1,40}:(\s|$)/.test(normalize(seg.map((p) => p.text).join('')));
+
+  function lineValue(line, want, dropNotes) {
+    const segs = lineSegments(line);
+    const k = segs.findIndex((seg) => segmentValue(seg, want, dropNotes) !== null);
+    if (k < 0) return null;
+    const value = segmentValue(segs[k], want, dropNotes);
     if (value) return value;
+    // The label alone on its line of text, the value on the next one ("Pharmacy:" then "Main St").
+    const next = segs[k + 1];
+    if (next && !looksLikeLabelLine(next)) {
+      return cleanLineValue(next.filter((p) => !(dropNotes && p.note)).map((p) => p.text).join(''), dropNotes);
+    }
     const inner = [...line.querySelectorAll(NESTED_LIST)].find((l) => l.closest(LINE) === line || l.parentElement === line);
     const first = inner && inner.querySelector('li, td');
     if (!first) return '';
@@ -345,8 +418,12 @@
     const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     let node;
     while ((node = walker.nextNode())) {
-      const t = normLabel(node.nodeValue);
-      if (!t || !(want.startsWith(t) || t.startsWith(want))) continue;   // the label can't begin here
+      // The label can only begin a line of this text (preformatted text holds several lines).
+      const begins = node.nodeValue.split('\n').some((part) => {
+        const t = normLabel(part);
+        return t && (want.startsWith(t) || t.startsWith(want));
+      });
+      if (!begins) continue;
       const parent = node.parentElement;
       if (!parent || SKIP_TAGS.has(parent.localName)) continue;
       const line = parent.closest(LINE);
@@ -371,6 +448,30 @@
   const targetName = (t) => t.label || t.selector || '(unnamed target)';
 
   // Picker helpers: guess the label of an element the user clicked.
+
+  // The label on the line of text that was clicked, from the exact spot (an email body is often
+  // one element holding many lines): "Phone" for a click on 555-0100 in "Phone: 555-0100", or
+  // "Pharmacy" for a click on the line under "Pharmacy:". null = no guess.
+  function labelAtPoint(pt) {
+    if (!pt || typeof document.caretRangeFromPoint !== 'function') return null;
+    const r = document.caretRangeFromPoint(pt.x, pt.y);
+    const node = r && r.startContainer;
+    if (!node || node.nodeType !== Node.TEXT_NODE || !node.parentElement) return null;
+    const line = node.parentElement.closest(LINE);
+    if (!line) return null;
+    const segs = lineSegments(line);
+    const k = segs.findIndex((seg) => seg.some((p) => p.node === node && r.startOffset >= p.at && r.startOffset <= p.at + p.text.length));
+    if (k < 0) return null;
+    const textOf = (seg) => normalize(seg.map((p) => p.text).join(''));
+    const text = textOf(segs[k]);
+    const m = text.match(/^(.{1,60}?)\s*:\s*\S/) || text.match(/^(.{1,60}?)\s+[-–—]+\s*\S/) || text.match(/^(.{1,60}?)-\s+\S/)
+      || text.match(/^(.{1,60}?\?)\s*\S/);
+    if (m) return m[1];
+    const prev = k > 0 ? textOf(segs[k - 1]) : '';
+    if (prev && prev.length <= 60 && /[:?\-–—]$/.test(prev)) return prev.replace(/[\s:\-–—=>]+$/, '');
+    return null;
+  }
+
   function labelBefore(el) {
     const inLine = labelInLine(el);
     if (inLine) return inLine;
@@ -398,7 +499,11 @@
       range.setEndBefore(target);
       const frag = range.cloneContents();
       frag.querySelectorAll(NESTED_LIST).forEach((n) => n.remove());
-      const before = normalize(frag.textContent);
+      // Only the line of text the value is on (an email body is often one block of <br> lines).
+      frag.querySelectorAll('br').forEach((n) => n.replaceWith('\n'));
+      frag.querySelectorAll([...BLOCK_TAGS].join(',')).forEach((n) => n.append('\n'));
+      const raw = frag.textContent;
+      const before = normalize(raw.slice(raw.lastIndexOf('\n') + 1));
       if (before) return before.length <= 80 ? before.replace(/[\s\-–—:=>]+$/, '') : null;
       // Nothing before it in its line: a value on the first line of a nested list belongs to the
       // line around that list.
@@ -1599,7 +1704,7 @@
       <label class="for-source">Source name <span class="help">(used in target templates as {name})</span>
         <input class="name" autocomplete="off" spellcheck="false" placeholder="e.g. patientName">
       </label>
-      <label class="for-label">Label text <span class="help">(matched ignoring case, spaces and punctuation)</span>
+      <label class="for-label">Label text <span class="help">(matched ignoring case, spaces and punctuation; for a source, several labels can be given as Phone | Callback)</span>
         <input class="label" autocomplete="off" spellcheck="false" placeholder="e.g. First and Last Name">
       </label>
       <div class="lookup"></div>
@@ -2003,7 +2108,7 @@
     if (picker.selected && picker.subPick) { pickOption(e); return; }
     if (picker.selected) return; // panel is open; ignore clicks on the page
     const el = pickTargetFromEvent(e);
-    if (el) openPanel(el);
+    if (el) { picker.clickPoint = { x: e.clientX, y: e.clientY }; openPanel(el); }
   }
 
   // "Pick option": fill the rule from a clicked radio option (its question, or else one of the
@@ -2110,7 +2215,9 @@
       setClickPanel(detectClick(el));
       return;
     }
-    const guess = picker.mode === 'source' ? labelBefore(el) : labelOfField(el);
+    const point = picker.clickPoint;
+    picker.clickPoint = null;   // only the first selection (not "Parent") uses the clicked spot
+    const guess = picker.mode === 'source' ? (labelAtPoint(point) || labelBefore(el)) : labelOfField(el);
     $('.label').value = guess ? tidyLabel(guess) : '';
     if (picker.mode === 'target') setupValueControls();
     updateLookup();
@@ -2230,7 +2337,7 @@
     placeBox(picker.shown, found && found !== picker.selected && !sameLine ? 'other' : null);
     $('.box').classList.add('picked');
     const shownEl = found || picker.selected;
-    $('.preview').textContent = shownEl ? (sourceText(shownEl) || '(empty)') : '';
+    $('.preview').textContent = shownEl ? ((found ? sourceText(shownEl) : readElement(shownEl)) || '(empty)') : '';
     updateNote();
   }
 

@@ -252,10 +252,10 @@
     "orderNo":      { "url": "source-app.example.com", "selector": "#header > h3" }
   },
   "targets": [
-    { "url": "patientsync.example.com", "label": "First and Last Name",
+    { "url": "target-app.example.com", "label": "First and Last Name",
       "value": ["{patientFirst} {patientLast}", "{callerName}"],   // first complete one wins
       "transform": ["trim", "title"] },
-    { "url": "patientsync.example.com", "label": "Date of Birth", "value": "{dob}",
+    { "url": "target-app.example.com", "label": "Date of Birth", "value": "{dob}",
       "transform": [{ "date": { "from": "MM/DD/YYYY", "to": "DD.MM.YYYY" } }] }
   ]
 }
