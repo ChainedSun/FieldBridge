@@ -19,7 +19,30 @@ chrome.runtime.onInstalled.addListener(async () => {
     if (current[key] === undefined) missing[key] = value;
   }
   if (Object.keys(missing).length) await chrome.storage.local.set(missing);
+  addPdfMenu();
 });
+chrome.runtime.onStartup.addListener(addPdfMenu);
+
+// ---------------------------------------------------------------- FieldBridge PDF viewer
+
+const VIEWER = chrome.runtime.getURL('viewer.html');
+const PDF_LINKS = ['*://*/*.pdf', '*://*/*.pdf?*', '*://*/*.PDF', '*://*/*.PDF?*', 'file:///*.pdf', 'file:///*.PDF'];
+
+// Right-click "Open PDF in FieldBridge" on links to PDFs and on PDFs shown in Chrome's own viewer.
+function addPdfMenu() {
+  if (!chrome.contextMenus) return;
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({ id: 'fb-pdf-link', title: 'Open PDF in FieldBridge', contexts: ['link'], targetUrlPatterns: PDF_LINKS });
+    chrome.contextMenus.create({ id: 'fb-pdf-page', title: 'Open this PDF in FieldBridge', contexts: ['page', 'frame'], documentUrlPatterns: PDF_LINKS });
+  });
+}
+if (chrome.contextMenus) {
+  chrome.contextMenus.onClicked.addListener((info, tab) => {
+    const url = info.menuItemId === 'fb-pdf-link' ? info.linkUrl : (info.frameUrl || info.pageUrl);
+    if (!url) return;
+    chrome.tabs.create({ url: VIEWER + '?url=' + encodeURIComponent(url), index: tab ? tab.index + 1 : undefined });
+  });
+}
 
 async function getSettings() {
   return { ...DEFAULTS, ...(await chrome.storage.local.get(Object.keys(DEFAULTS))) };

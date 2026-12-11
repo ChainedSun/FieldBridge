@@ -26,7 +26,7 @@
   let captureAgain = false;
   let fillTimer = null;
   let pollTimer = null;
-  let lastHref = location.href;
+  let lastHref = pageHref();
   let dead = false;                     // extension was reloaded; this copy is orphaned
 
   // The script runs in every frame (the app may live in an iframe). Each copy has its own token so
@@ -62,6 +62,10 @@
 
   // ---------------------------------------------------------------- helpers
 
+  // The page's address for matching. The FieldBridge PDF viewer sets its own:
+  // https://fieldbridge.pdf/<file name>, so a Page of "fieldbridge.pdf" matches every PDF opened there.
+  function pageHref() { return globalThis.__fieldbridgePage || location.href; }
+
   const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
   // URL patterns in the mapping:
@@ -70,7 +74,7 @@
   //   "app.example.com/orders/*/edit" * matches anything
   //   "https://app.example.com/x?y=*" full-URL pattern (anything containing "://")
   //   "" or "*"                       any page
-  function urlMatches(pattern, href = location.href) {
+  function urlMatches(pattern, href = pageHref()) {
     if (pattern == null) return true;
     pattern = String(pattern).trim();
     if (pattern === '' || pattern === '*') return true;
@@ -232,7 +236,10 @@
         const r = run.getBoundingClientRect();
         if (prev && r.height && prev.r.height) {
           const h = Math.min(r.height, prev.r.height);
-          const sameLine = Math.abs((r.top + r.bottom) / 2 - (prev.r.top + prev.r.bottom) / 2) < h * 0.5;
+          let sameLine = Math.abs((r.top + r.bottom) / 2 - (prev.r.top + prev.r.bottom) / 2) < h * 0.5;
+          // Two columns side by side: a wide gap, then another "Label: value", starts a new line.
+          // (A table row "Visit Date      12/01/2026" stays one line: its right side is no label.)
+          if (sameLine && r.left - prev.r.right > h * 2 && /^[^:]{1,40}:\s*\S/.test(run.textContent.trim())) sameLine = false;
           if (!sameLine) {
             if (prev.run.nextSibling?.nodeName !== 'BR') {
               const br = document.createElement('br');
@@ -1243,7 +1250,7 @@
         break;
       }
       case 'pageUrl': {
-        const is = location.href.toLowerCase().includes(String(c.pageUrl).toLowerCase());
+        const is = pageHref().toLowerCase().includes(String(c.pageUrl).toLowerCase());
         holds = c.not ? !is : is;
         break;
       }
@@ -1452,7 +1459,7 @@
 
     captureBusy = true;
     try {
-      const r = await send({ type: 'pushData', fields: changed, source: location.href });
+      const r = await send({ type: 'pushData', fields: changed, source: pageHref() });
       if (r.ok) Object.assign(lastSent, changed);
     } finally {
       captureBusy = false;
@@ -2193,7 +2200,7 @@
     const now = readSourcesNow();
     const srcCtx = { ...sourceRuleContext(now), noOpen: true };
     return {
-      url: location.href,
+      url: pageHref(),
       pdf: pdfReport(),
       autoFill: !!settings.autoFill,
       captureEnabled: !!settings.captureEnabled,
@@ -2964,7 +2971,7 @@
     $('.when-state').textContent = '';
     picker.subPick = false;
     $('.pick-option').textContent = 'Pick option';
-    $('.url').value = location.host;
+    $('.url').value = (() => { try { return new URL(pageHref()).host; } catch { return location.host; } })();
     $('.err').textContent = '';
     $('.panel').hidden = false;
     selectElement(el);
@@ -3326,7 +3333,12 @@
 
   // ---------------------------------------------------------------- messages from popup / background
 
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  chrome.runtime.onMessage.addListener(onMessage);
+  // In the FieldBridge PDF viewer (an extension page) the popup can also call this directly.
+  if (location.protocol === 'chrome-extension:') {
+    globalThis.__fieldbridgeMessage = (msg) => new Promise((resolve) => { if (onMessage(msg, {}, resolve) !== true) setTimeout(() => resolve(undefined), 0); });
+  }
+  function onMessage(msg, sender, sendResponse) {
     if (!msg || dead) return false;
     switch (msg.type) {
       case 'ping':
@@ -3358,7 +3370,7 @@
       default:
         return false;
     }
-  });
+  }
 
   // ---------------------------------------------------------------- shortcuts
 
@@ -3400,8 +3412,8 @@
     // Single-page apps change the URL without reloading.
     setInterval(() => {
       if (dead) return;
-      if (location.href !== lastHref) {
-        lastHref = location.href;
+      if (pageHref() !== lastHref) {
+        lastHref = pageHref();
         updateActivity();
       }
     }, 1000);

@@ -11,10 +11,19 @@ async function activeTab() {
 
 const NOT_RUNNING = 'FieldBridge is not running on this page. Reload the page (it cannot run on browser pages such as chrome:// or the extension store).';
 
+// The FieldBridge PDF viewer open in this tab (an extension page, reached directly), or null.
+function viewerIn(tab) {
+  if (!tab || !tab.url || !tab.url.startsWith(chrome.runtime.getURL('viewer.html'))) return null;
+  const view = chrome.extension.getViews({ type: 'tab', tabId: tab.id })[0];
+  return view && view.__fieldbridgeMessage ? view : null;
+}
+
 // Sends to every frame of the tab (the picker starts in all of them).
 async function toTab(msg) {
   const tab = await activeTab();
   if (!tab || tab.id == null) return { ok: false, error: 'No active tab.' };
+  const view = viewerIn(tab);
+  if (view) return (await view.__fieldbridgeMessage(msg).catch(() => null)) || { ok: false, error: NOT_RUNNING };
   try {
     return await chrome.tabs.sendMessage(tab.id, msg);
   } catch {
@@ -26,6 +35,12 @@ async function toTab(msg) {
 async function toEachFrame(msg) {
   const tab = await activeTab();
   if (!tab || tab.id == null) return [];
+  // The FieldBridge PDF viewer is an extension page: talk to it directly.
+  const view = viewerIn(tab);
+  if (view) {
+    const r = await view.__fieldbridgeMessage(msg).catch(() => null);
+    return r && r.ok ? [r] : [];
+  }
   let frames = [{ frameId: 0 }];
   try { frames = (await chrome.webNavigation.getAllFrames({ tabId: tab.id })) || frames; } catch { /* keep top only */ }
   const replies = await Promise.all(frames.map((f) =>
@@ -318,6 +333,17 @@ $('pickTarget').addEventListener('click', () => startPicker('target'));
 $('pickClick').addEventListener('click', () => startPicker('click'));
 $('options').addEventListener('click', (e) => { e.preventDefault(); chrome.runtime.openOptionsPage(); });
 
+// FieldBridge PDF viewer: opens the PDF this tab shows (by its address), or an empty viewer to
+// open a file in.
+$('pdfViewer').addEventListener('click', async (e) => {
+  e.preventDefault();
+  const tab = await activeTab();
+  const viewer = chrome.runtime.getURL('viewer.html');
+  const url = tab && tab.url && /^(https?|file):/.test(tab.url) && /\.pdf([?#]|$)/i.test(tab.url) ? tab.url : null;
+  await chrome.tabs.create({ url: url ? viewer + '?url=' + encodeURIComponent(url) : viewer, index: tab ? tab.index + 1 : undefined });
+  window.close();
+});
+
 // PDF check: how this tab's frames are built (no page text in it), to share when PDF text can't be read.
 $('pdfCheck').addEventListener('click', async (e) => {
   e.preventDefault();
@@ -328,7 +354,9 @@ $('pdfCheck').addEventListener('click', async (e) => {
   const site = (url) => { try { const u = new URL(url); return u.protocol === 'http:' || u.protocol === 'https:' ? u.protocol + '//' + u.host : u.protocol; } catch { return '?'; } };
   const out = [`FieldBridge ${chrome.runtime.getManifest().version} PDF check: ${frames.length} frame(s) in this tab`];
   for (const f of frames) {
-    const r = await chrome.tabs.sendMessage(tab.id, { type: 'pdfCheck' }, { frameId: f.frameId }).catch(() => null);
+    const view = viewerIn(tab);
+    const r = view ? await view.__fieldbridgeMessage({ type: 'pdfCheck' }).catch(() => null)
+      : await chrome.tabs.sendMessage(tab.id, { type: 'pdfCheck' }, { frameId: f.frameId }).catch(() => null);
     out.push('', `--- frame ${f.frameId} (inside ${f.parentFrameId}) ${site(f.url)}`);
     if (!r || !r.ok) { out.push('FieldBridge is NOT running in this frame (it cannot see inside it).'); continue; }
     for (const [k, v] of Object.entries(r.result)) {

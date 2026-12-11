@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "FieldBridge",
-  "version": "1.7.3",
+  "version": "1.8.0",
   "description": "Captures text from chosen page elements into a local FieldBridge server and fills chosen fields with it in another browser.",
   "permissions": [
     "storage",
-    "webNavigation"
+    "webNavigation",
+    "contextMenus"
   ],
   "host_permissions": [
     "http://localhost/*"
@@ -72,5 +73,8 @@
     "openOptions": {
       "description": "Open the settings in a new tab"
     }
-  }
+  },
+  "optional_host_permissions": [
+    "<all_urls>"
+  ]
 }

@@ -1,0 +1,45 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>FieldBridge PDF viewer</title>
+  <link rel="stylesheet" href="viewer.css">
+</head>
+<body>
+  <!-- The FieldBridge PDF viewer: opens a PDF in this tab, in memory (nothing is uploaded), with
+       its text laid over each page so sources, the picker and capturing work as on any page. -->
+  <header class="bar">
+    <label class="btn">Open PDF…<input type="file" id="file" accept="application/pdf,.pdf" hidden></label>
+    <span id="name" class="name">No PDF open</span>
+    <span class="grow"></span>
+    <label>Zoom
+      <select id="zoom">
+        <option value="fit">Fit width</option>
+        <option value="1">100%</option>
+        <option value="1.25">125%</option>
+        <option value="1.5">150%</option>
+        <option value="2">200%</option>
+      </select>
+    </label>
+  </header>
+  <div id="status" class="status">Open a PDF, or drag one onto this page. It is read here, in memory, and not sent anywhere.</div>
+  <div id="allow" class="allow" hidden>
+    <span id="allowText"></span>
+    <button id="allowBtn">Allow</button>
+  </div>
+  <form id="pw" class="pw" hidden>
+    <span id="pwText">This PDF has a password.</span>
+    <input type="password" id="pwInput" autocomplete="off">
+    <button>Open</button>
+  </form>
+  <section id="fields" class="fields" hidden>
+    <h2>Form fields in this PDF</h2>
+    <div id="fieldList"></div>
+  </section>
+  <main id="pages"></main>
+  <div id="drop" class="drop" hidden>Drop the PDF to open it</div>
+  <script type="module" src="viewer.js"></script>
+  <script src="mapping.js"></script>
+  <script src="content.js"></script>
+</body>
+</html>
