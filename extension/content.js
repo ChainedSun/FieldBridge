@@ -21,6 +21,13 @@
   let lastSent = Object.create(null);   // source name -> last value sent to the server
   let lastFilled = new WeakMap();       // element -> last value we put into it
   const lastRule = new WeakMap();       // element -> which rule filled (or cleared) it last
+  // element -> { key, why, tries, at, retry }: a fill that failed. When no menu entry fits it is not
+  // tried again until the value or the rule changes (or with Fill now); a menu that did not open or
+  // could not be read (it may still be loading) gets a few more tries, further apart, then stops.
+  const failedFill = new WeakMap();
+  const FILL_RETRY_MS = [2000, 5000, 15000];
+  let fillProblem = '';                 // why the last setFieldValue failed, in plain words
+  let fillRetry = false;                // ... and whether trying again later may help
   let cachedData = null;                // last data.json fetched for filling
   let observer = null;
   let captureTimer = null;
@@ -1109,8 +1116,8 @@
     // Labels with exactly this text first, then labels that start with it and go on after a
     // separator: "Chief Complaint - 23/32" (a live character count) for "Chief Complaint".
     const labels = [...document.querySelectorAll('label')];
-    const exact = labels.filter((lab) => normLabel(lab.textContent) === want);
-    const longer = labels.filter((lab) => !exact.includes(lab) && labelEndIn(lab.textContent, want) >= 0);
+    const exact = labels.filter((lab) => normLabel(labelText(lab)) === want);
+    const longer = labels.filter((lab) => !exact.includes(lab) && labelEndIn(labelText(lab), want) >= 0);
     for (const lab of [...exact, ...longer]) {
       const ctl = controlOfLabel(lab);
       if (take(ctl)) return ctl;
@@ -1133,6 +1140,12 @@
   // (looking at following siblings, then the parents' following siblings).
   function valueAfterLabel(lab) {
     if (lab.localName === 'label' && lab.control) return lab.control;
+    if (lab.localName === 'label' && lab.htmlFor) {
+      // <label for> naming a menu's box (PrimeNG: <p-select id="Location">): the menu in it.
+      const byId = document.getElementById(lab.htmlFor);
+      const inner = byId && controlIn(byId);
+      if (inner) return inner;
+    }
     if (textFollowsOnLine(lab)) return null;   // the value is plain text on the same line: read the line
     let el = lab;
     for (let i = 0; el && el !== document.body && i < 4; i++, el = el.parentElement) {
@@ -1548,8 +1561,16 @@
     return null;
   }
 
+  // A label's own text, without the field it may hold (<label>Status <select>…</select></label>).
+  function labelText(lab) {
+    if (!lab.querySelector('select, textarea, input')) return readText(lab);
+    const c = lab.cloneNode(true);
+    for (const f of c.querySelectorAll('select, textarea, input')) f.remove();
+    return normalize(c.textContent);
+  }
+
   function labelOfField(el) {
-    if (el.labels && el.labels.length) return readText(el.labels[0]);
+    if (el.labels && el.labels.length) return labelText(el.labels[0]);
     // A <label for> naming the field's box (PrimeNG: <label for="Pathway"> on <p-autocomplete id="Pathway">)
     for (let a = el, i = 0; a && a !== document.body && i < 4; i++, a = a.parentElement) {
       const l = a.id && document.querySelector(`label[for="${CSS.escape(a.id)}"]`);
@@ -2006,29 +2027,55 @@
     else el.value = value;
   }
 
+  // How a field takes its value when its target doesn't say ("kind"): what the picker shows as
+  // the kind it sees. 'menu' = a dropdown to pick from, 'suggest' = type and pick a suggestion.
+  function detectTargetKind(el) {
+    if (!(el instanceof Element)) return 'text';
+    if (el instanceof HTMLSelectElement || isCombo(el)) return 'menu';
+    if (el instanceof HTMLInputElement && !/^(checkbox|radio)$/i.test(el.type || '')) {
+      if (isSuggestBox(el) || el.getAttribute('list')) return 'suggest';
+      const box = el.closest('.x-field, .x-form-item') || el.parentElement;
+      if (el.getAttribute('role') === 'combobox' || /combo/i.test(`${el.id} ${el.getAttribute('name') || ''}`)
+        || (box && box.matches('[class*="combo"], [id*="combo"]')) || (box && box.querySelector('.x-form-arrow-trigger'))) return 'menu';
+    }
+    return 'text';
+  }
+
+  // A <select>: the option with this value, else the entry that fits the text (see Lib.bestOption).
+  function chooseInSelect(el, value) {
+    const opts = Array.from(el.options);
+    let opt = opts.find((o) => o.value === value);
+    if (!opt) {
+      const k = Lib.bestOption(opts.map((o) => o.text), value);
+      opt = k >= 0 ? opts[k] : null;
+    }
+    if (!opt) { fillProblem = 'no entry in its menu fits the value'; return false; }
+    nativeSetValue(HTMLSelectElement.prototype, el, opt.value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
   // Sets a value so that the page's framework notices it: use the native setter, then fire the
-  // events a real user would cause.
-  function setFieldValue(el, value) {
+  // events a real user would cause. kind: the target's "kind" ('auto' = decided by the field).
+  function setFieldValue(el, value, kind = 'auto', target = {}) {
     value = String(value ?? '');
+    const box = el instanceof HTMLInputElement && /^(checkbox|radio)$/i.test(el.type || '');
+
+    if (el instanceof HTMLSelectElement) return chooseInSelect(el, value);
+    if (isCombo(el) || (kind === 'menu' && !isFormField(el) && !el.isContentEditable)) return chooseInCombo(el, value);
+    if (kind === 'menu' && el instanceof HTMLInputElement && !box && value.trim()) return chooseInList(el, value, target);
 
     if (el instanceof HTMLInputElement) {
-      const type = (el.type || '').toLowerCase();
-      if (type === 'checkbox' || type === 'radio') {
+      if (box) {
         const want = /^(true|1|yes|on|checked|x)$/i.test(value.trim());
         if (el.checked !== want) el.click();
         return true;
       }
       nativeSetValue(HTMLInputElement.prototype, el, asFilled(el, value));
-      if (isSuggestBox(el)) return typeAndChoose(el, value);
+      if (kind === 'suggest' || (kind === 'auto' && isSuggestBox(el))) return typeAndChoose(el, value);
     } else if (el instanceof HTMLTextAreaElement) {
       nativeSetValue(HTMLTextAreaElement.prototype, el, value);
-    } else if (el instanceof HTMLSelectElement) {
-      const opts = Array.from(el.options);
-      const opt = opts.find((o) => o.value === value) || opts.find((o) => normLabel(o.text) === normLabel(value));
-      if (!opt) return false;
-      nativeSetValue(HTMLSelectElement.prototype, el, opt.value);
-    } else if (isCombo(el)) {
-      return chooseInCombo(el, value);
     } else if (el.isContentEditable) {
       return setEditableText(el, value);
     } else {
@@ -2092,52 +2139,101 @@
     return null;
   }
 
-  // The search box of an open list (PrimeNG's filter), if it has one.
-  function listSearchBox(opt, field) {
-    for (let box = opt.parentElement, i = 0; box && box !== document.body && i < 5; i++, box = box.parentElement) {
-      const input = [...box.querySelectorAll('input:not([type=hidden]):not([type=checkbox]):not([type=radio])')].find((x) => x !== field && isVisible(x));
-      if (input) return input;
-    }
-    return null;
-  }
-
   function closeList(el) {
     for (const t of [document.activeElement, el]) {
       if (t) t.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
     }
   }
 
-  // A dropdown that is not a <select> (role="combobox" on a span or div): open it, type into its
-  // search box when the option isn't shown, click the option. Clearing is left alone.
+  const optionName = (o) => normalize(o.getAttribute('aria-label') || o.textContent);
+
+  // The options of an open list once they stop coming in (a list may fill in bit by bit).
+  async function settledOptions(el) {
+    let opts = await waitFor(() => shownOptions(el));
+    for (let i = 0; opts && i < 8; i++) {
+      await pause(80);
+      const again = shownOptions(el);
+      if (!again) break;
+      if (again.length === opts.length) return again;
+      opts = again;
+    }
+    return opts;
+  }
+
+  // A dropdown that is not a <select> (role="combobox" on a span or div, e.g. PrimeNG's p-select):
+  // open it, read its entries, click the one that fits the value (Lib.bestOption: the same text,
+  // else the only one that starts with it, contains it or holds all its words). Nothing is typed
+  // into it. Clearing is left alone.
   async function chooseInCombo(el, value) {
     if (!normLabel(value)) return false;
     if (normLabel(currentValueOf(el)) === normLabel(value)) return true;
-    if (el.getAttribute('aria-disabled') === 'true' || el.closest('[disabled], .p-disabled')) return false;
+    if (el.getAttribute('aria-disabled') === 'true' || el.closest('[disabled], .p-disabled')) { fillProblem = 'its menu is switched off'; return false; }
     const prevFocus = document.activeElement;
     press(el);
-    let opts = await waitFor(() => shownOptions(el));
-    if (!opts) { closeList(el); return false; }
-    let opt = optionFor(opts, value);
-    if (!opt) {
-      const search = listSearchBox(opts[0], el);
-      if (search) {
-        nativeSetValue(HTMLInputElement.prototype, search, value);
-        search.dispatchEvent(new Event('input', { bubbles: true }));
-        await pause(150);
-        opts = await waitFor(() => shownOptions(el));
-        opt = opts && optionFor(opts, value);
-      }
-    }
-    if (!opt) {
-      console.warn(`[FieldBridge] "${value}" is not one of the dropdown's options.`, el);
+    const opts = await settledOptions(el);
+    if (!opts) { closeList(el); fillProblem = 'its menu did not open'; fillRetry = true; return false; }
+    const k = Lib.bestOption(opts.map(optionName), value);
+    if (k < 0) {
+      console.warn(`[FieldBridge] no entry of this menu (${opts.length} entries) fits the value; it is tried again once the value changes.`, el);
+      fillProblem = `none of its ${opts.length} menu entries fits the value`;
       closeList(el);
       return false;
     }
+    const opt = opts[k];
+    const want = normLabel(optionName(opt));
+    if (normLabel(currentValueOf(el)) === want) { closeList(el); return true; }   // already chosen
     opt.scrollIntoView({ block: 'nearest' });
     press(opt);
     await pause(80);
     if (prevFocus && prevFocus !== document.activeElement && typeof prevFocus.focus === 'function') prevFocus.focus({ preventScroll: true });
-    return normLabel(currentValueOf(el)) === normLabel(value) || !shownOptions(el);
+    return normLabel(currentValueOf(el)) === want || !shownOptions(el);
+  }
+
+  // A text box with a dropdown list (Ext's combo, an input with role="combobox"), filled as a menu:
+  // read its entries, then open it and click the entry that fits the value. If the entry can't be
+  // clicked, its exact text is put in the box instead.
+  async function chooseInList(el, value, target) {
+    const options = await listOptionsFor(el, target, true);
+    if (!options) { fillProblem = 'its menu could not be read'; fillRetry = true; return false; }
+    const k = Lib.bestOption(options, value);
+    if (k < 0) {
+      fillProblem = `none of its ${options.length} menu entries fits the value`;
+      return false;
+    }
+    const want = options[k];
+    if (normLabel(currentValueOf(el)) === normLabel(want)) return true;
+    if (await clickListEntry(el, want)) return true;
+    nativeSetValue(HTMLInputElement.prototype, el, want);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  }
+
+  // Opens a text box's list and clicks the entry showing exactly this text. true = it now shows it.
+  async function clickListEntry(el, text) {
+    const before = new Set([...document.querySelectorAll(LIST_BOXES)].filter(isVisible));
+    const hadFocus = document.activeElement;
+    const trigger = listTrigger(el);
+    if (trigger) realClick(trigger);
+    else el.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, bubbles: true }));
+    const want = normLabel(text);
+    const item = await waitFor(() => {
+      const box = ownedList(el) || [...document.querySelectorAll(LIST_BOXES)].find((b) => isVisible(b) && !before.has(b))
+        || [...document.querySelectorAll(LIST_BOXES)].find(isVisible);
+      return box && [...box.querySelectorAll(LIST_ITEMS)].find((i) => normLabel(i.textContent) === want && isVisible(i));
+    }, LIST_WAIT_MS);
+    if (item) {
+      item.scrollIntoView({ block: 'nearest' });
+      realClick(item);
+      await pause(80);
+    } else {
+      el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    }
+    if (document.activeElement === el && hadFocus !== el) {
+      el.blur();
+      if (hadFocus && hadFocus !== document.body && typeof hadFocus.focus === 'function') hadFocus.focus();
+    }
+    return normLabel(currentValueOf(el)) === want;
   }
 
   // A text box that suggests choices while typing (aria-autocomplete, e.g. PrimeNG's p-autocomplete).
@@ -2650,18 +2746,29 @@
       value = asFilled(el, value);
 
       const ruleChanged = lastRule.has(el) && lastRule.get(el) !== ruleId;
+      const failKey = ruleId + '|' + value;
       if (!force) {
         if (document.activeElement === el) continue; // don't fight someone typing in it
         if (!ruleChanged && lastFilled.get(el) === value) { result.unchanged.push(name); continue; }
         if (currentValueOf(el) === value) { lastFilled.set(el, value); lastRule.set(el, ruleId); result.unchanged.push(name); continue; }
+        // Failed before with this same value: not again every few seconds (it would open the menu each time).
+        const old = failedFill.get(el);
+        const wait = old && old.retry && old.tries <= FILL_RETRY_MS.length ? FILL_RETRY_MS[old.tries - 1] : Infinity;
+        if (old && old.key === failKey && Date.now() - old.at < wait) { result.failed.push(old.why ? `${name} (${old.why})` : name); continue; }
       }
 
-      if (await setFieldValue(el, value)) {
+      const before = failedFill.get(el);
+      fillProblem = '';
+      fillRetry = false;
+      if (await setFieldValue(el, value, Lib.targetKind(target), target)) {
         lastFilled.set(el, value);
         lastRule.set(el, ruleId);
+        failedFill.delete(el);
         result.filled.push(name);
       } else {
-        result.failed.push(name);
+        const tries = before && before.key === failKey ? before.tries + 1 : 1;
+        failedFill.set(el, { key: failKey, why: fillProblem, tries, at: Date.now(), retry: fillRetry });
+        result.failed.push(fillProblem ? `${name} (${fillProblem})` : name);
       }
     }
     return result;
@@ -2959,14 +3066,24 @@
       <label class="for-source">Source name <span class="help">(used in target templates as {name})</span>
         <input class="name" autocomplete="off" spellcheck="false" placeholder="e.g. patientName">
       </label>
-      <label class="for-label">Label text <span class="help">(matched ignoring case, spaces and punctuation; for a source, several labels can be given as Phone | Callback)</span>
+      <label class="for-source">What it captures <span class="help src-seen"></span>
+        <select class="src-kind">
+          <option value="text">Text after a label (or a field's value)</option>
+          <option value="after">Text after words anywhere in a line</option>
+          <option value="radio">The selected option of a radio group</option>
+          <option value="checkbox">Whether a checkbox is ticked</option>
+        </select>
+      </label>
+      <label class="for-label"><span class="label-cap">Label text</span> <span class="help label-help"></span>
         <input class="label" autocomplete="off" spellcheck="false" placeholder="e.g. First and Last Name">
       </label>
-      <label class="for-source">Value ends before <span class="help">(optional: words where the value stops, e.g. Thanks; it may then run over several lines. Empty = the end of the line)</span>
+      <label class="for-source src-until">Value ends before <span class="help">(optional: words where the value stops, e.g. Thanks; it may then run over several lines. Empty = the end of the line)</span>
         <input class="until" autocomplete="off" spellcheck="false" placeholder="end of the line">
       </label>
-      <label class="for-source tick-row"><input type="checkbox" class="anywhere"> The words can be anywhere in a line <span class="help">(captures the text after them, e.g. "call back at" in "Please call back at 555-0100")</span></label>
       <div class="lookup"></div>
+      <label class="for-target">Kind <span class="help tg-seen"></span>
+        <select class="tg-kind"></select>
+      </label>
       <label class="for-target">Fill with
         <select class="fill"></select>
       </label>
@@ -3105,7 +3222,14 @@
 
     $('.selector').addEventListener('input', updateLookup);
     $('.label').addEventListener('input', updateLookup);
-    $('.anywhere').addEventListener('change', updateLookup);
+    $('.src-kind').addEventListener('change', () => { onSrcKindChanged(); updateLookup(); });
+    for (const k of Lib.TARGET_KINDS) {
+      const o = document.createElement('option');
+      o.value = k.id;
+      o.textContent = k.name;
+      $('.tg-kind').appendChild(o);
+    }
+    $('.tg-kind').addEventListener('change', updateNote);
     $('.until').addEventListener('input', updateLookup);
     $('.name').addEventListener('input', updateNote);
     $('.value').addEventListener('input', updateNote);
@@ -3543,18 +3667,115 @@
       const c = caretAt(point);
       picker.clickNode = c ? c.node : null;
     }
-    let guess = picker.mode === 'source' ? labelAtPoint(point) : labelOfField(el);
-    let anywhere = false;
-    if (!guess && picker.mode === 'source') {
-      // Mid-sentence: the words before the click, found anywhere in a line.
-      guess = phraseBeforePoint(point);
-      anywhere = !!guess;
-      if (!guess) guess = labelBefore(el);
+    const choice = picker.mode === 'source' ? choiceOf(el) : null;
+    picker.choice = choice;
+    let guess = null;
+    let kind = 'text';
+    if (choice && choice.kind === 'radio') {
+      // A radio option: its group's question (or, without one, the group's longest option).
+      const group = groupOf(choice.el);
+      guess = questionBefore(group) || group.map(optionLabel).filter(Boolean).sort((a, b) => b.length - a.length)[0] || '';
+      kind = 'radio';
+    } else if (choice) {
+      guess = optionLabel(choice.el);
+      kind = 'checkbox';
+    } else {
+      guess = picker.mode === 'source' ? labelAtPoint(point) || (isFormField(el) || isCombo(el) ? labelOfField(el) : null) : labelOfField(el);
+      if (!guess && picker.mode === 'source') {
+        // Mid-sentence: the words before the click, found anywhere in a line.
+        guess = phraseBeforePoint(point);
+        if (guess) kind = 'after';
+        else guess = labelBefore(el);
+      }
     }
     $('.label').value = guess ? tidyLabel(guess) : '';
-    $('.anywhere').checked = anywhere;
-    if (picker.mode === 'target') setupValueControls();
+    if (picker.mode === 'source') {
+      $('.src-kind').value = kind;
+      $('.src-seen').textContent = `(FieldBridge sees ${SOURCE_SEEN[kind]}; change it if that's wrong)`;
+      onSrcKindChanged();
+    } else {
+      $('.label-cap').textContent = 'Label text';
+      $('.label-help').textContent = '(matched ignoring case, spaces and punctuation)';
+    }
+    if (picker.mode === 'target') {
+      setupValueControls();
+      const seen = detectTargetKind(el);
+      const existing = findExistingTarget($('.label').value.trim(), $('.url').value.trim());
+      $('.tg-kind').value = existing && existing.kind ? Lib.targetKind(existing) : seen;
+      $('.tg-seen').textContent = `(FieldBridge sees ${TARGET_SEEN[seen]}; change it if that's wrong)`;
+    }
     updateLookup();
+  }
+
+  const SOURCE_SEEN = { text: 'text or a field', after: 'words in a sentence', radio: 'a radio option', checkbox: 'a checkbox' };
+  const TARGET_SEEN = { text: 'a text box', menu: 'a menu', suggest: 'a box with suggestions' };
+
+  // The radio option or checkbox a picked element is or belongs to (its label counts): { kind, el } or null.
+  function choiceOf(el) {
+    const lab = el.closest('label');
+    const ctl = lab && lab.control;
+    for (const [sel, kind, wrap] of [[RADIO, 'radio', '.x-form-type-radio'], [CHECKBOXES, 'checkbox', '.x-form-type-checkbox']]) {
+      const hit = el.closest(sel) || (ctl && ctl.matches(sel) ? ctl : null) || (el.closest(wrap) && el.closest(wrap).querySelector(sel))
+        || (el.children.length <= 2 && [...el.querySelectorAll(sel)].length === 1 && normLabel(el.textContent).length <= 60 ? el.querySelector(sel) : null);
+      if (hit) return { kind, el: hit };
+    }
+    return null;
+  }
+
+  // The source's kind as chosen in the panel.
+  const srcKind = () => $('.src-kind').value;
+
+  // Source kind changed: the label box asks for what that kind is found by.
+  function onSrcKindChanged() {
+    const k = srcKind();
+    const caps = {
+      text: ['Label text', '(the text right before the value; matched ignoring case, spaces and punctuation; several: Phone | Callback)'],
+      after: ['Words before the value', '(found anywhere in a line, e.g. "call back at" in "Please call back at 555-0100"; the text after them is captured)'],
+      radio: ['Question', '(the text shown just before the radio group; or one of its options when it has no question)'],
+      checkbox: ['Checkbox label', '(the text of the checkbox; captures "ticked" or "unticked")'],
+    }[k];
+    $('.label-cap').textContent = caps[0];
+    $('.label-help').textContent = caps[1];
+    const choice = k === 'radio' || k === 'checkbox';
+    $('.src-until').hidden = choice;
+    $('.for-selector').hidden = choice;
+  }
+
+  // A radio / checkbox source as the panel describes it.
+  function panelChoiceSource() {
+    const text = $('.label').value.trim();
+    if (srcKind() === 'checkbox') return { checkbox: text };
+    const isOption = Array.from(document.querySelectorAll(RADIO)).some((o) => normLabel(optionLabel(o)) === normLabel(text));
+    return isOption ? { group: text } : { question: text };
+  }
+
+  // Source picker, radio or checkbox: does the text find the picked one, and what does it read now?
+  function updateChoiceLookup() {
+    const lookup = $('.lookup');
+    const src = panelChoiceSource();
+    const text = $('.label').value.trim();
+    const picked = picker.choice && picker.choice.el;
+    let found = null;
+    let hits = false;
+    if (text && src.checkbox !== undefined) {
+      found = findCheckbox(text);
+      hits = !!found && found === picked;
+    } else if (text) {
+      const group = findGroup(src);
+      found = group ? (selectedIn(group) || group[0]) : null;
+      hits = !!group && (!picked || group.includes(picked));
+    }
+    if (!text) { lookup.textContent = srcKind() === 'checkbox' ? 'Enter the checkbox label.' : 'Enter the question (or one of the options).'; lookup.className = 'lookup bad'; }
+    else if (!found) { lookup.textContent = srcKind() === 'checkbox' ? 'No checkbox with this label.' : 'No radio group found for this text.'; lookup.className = 'lookup bad'; }
+    else if (hits) { lookup.textContent = srcKind() === 'checkbox' ? 'This finds the checkbox you clicked.' : 'This finds the radio group you clicked.'; lookup.className = 'lookup good'; }
+    else { lookup.textContent = 'This finds a different one (shown in orange).'; lookup.className = 'lookup warn'; }
+    const now = found ? readSourceNow(src) : undefined;
+    $('.preview').textContent = now === undefined ? '' : now === null || now === '' ? '(nothing selected)' : now;
+    const shown = found || picker.selected;
+    picker.shown = shown;
+    placeBox(shown && (shown.closest('.x-form-type-radio, .x-form-type-checkbox, label') || shown), found && !hits ? 'other' : null);
+    $('.box').classList.add('picked');
+    updateNote();
   }
 
   const KEEP = '__keep__';
@@ -3631,6 +3852,7 @@
   function updateLookup() {
     if (picker.mode === 'click') { updateClickLookup(); return; }
     const isSource = picker.mode === 'source';
+    if (isSource && (srcKind() === 'radio' || srcKind() === 'checkbox')) { updateChoiceLookup(); return; }
     const label = $('.label').value.trim();
     const sel = $('.selector').value.trim();
     const lookup = $('.lookup');
@@ -3638,7 +3860,7 @@
 
     let found = null;
     let how = '';
-    const anywhere = isSource && $('.anywhere').checked;
+    const anywhere = isSource && srcKind() === 'after';
     let afterValue = null;
     let afterStart = null;
     if (label && anywhere) {
@@ -3822,7 +4044,16 @@
     const url = $('.url').value.trim();
     const err = $('.err');
 
-    const anywhere = isSource && $('.anywhere').checked;
+    if (isSource && (srcKind() === 'radio' || srcKind() === 'checkbox')) {
+      const name = $('.name').value.trim();
+      const src = panelChoiceSource();
+      if (!label) { err.textContent = srcKind() === 'checkbox' ? 'Enter the checkbox label.' : 'Enter the question (or one of the options).'; return; }
+      if (src.checkbox !== undefined ? !findCheckbox(label) : !findGroup(src)) { err.textContent = 'This finds nothing on this page.'; return; }
+      if (!name) { err.textContent = 'Give the source a name.'; $('.name').focus(); return; }
+      if (/[{}]/.test(name)) { err.textContent = 'The name cannot contain { or }.'; return; }
+      return saveSourceMsg({ type: 'upsertSource', name, source: { url, ...src } }, opts);
+    }
+    const anywhere = isSource && srcKind() === 'after';
     const picked = anywhere && label ? pickedAfter(label) : null;
     const located = label
       ? (anywhere ? picked : isSource ? findSourceByLabel(label) : findTargetByLabel(label))
@@ -3842,7 +4073,7 @@
       msg = { type: 'upsertSource', name, source: place };
     } else {
       const fill = $('.fill').value;
-      const target = { ...place };
+      const target = { ...place, kind: $('.tg-kind').value };
       if (fill !== KEEP) {
         if (!fill) { err.textContent = 'Choose a source to fill this field with.'; $('.fill').focus(); return; }
         const custom = fill === CUSTOM ? $('.value').value.replace(/^\s+|\s+$/g, '') : null;
@@ -3857,6 +4088,13 @@
       msg = { type: 'upsertTarget', target };
     }
 
+    return saveSourceMsg(msg, opts);
+  }
+
+  // Sends a picked source or target to be saved, then captures or fills it.
+  async function saveSourceMsg(msg, opts) {
+    const isSource = msg.type === 'upsertSource';
+    const err = $('.err');
     err.textContent = '';
     const r = await send(msg);
     if (!r.ok) { err.textContent = r.error; return; }

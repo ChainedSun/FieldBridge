@@ -75,6 +75,12 @@
     '  A list is a backup order: ["{patientName}", "{callerName}"] uses the caller\'s name while the patient\'s is not captured.',
     '  Your own text goes around the sources: "Call back at {phone}". "\\n" is a new line ("{name}\\n{phone}"); a one-line',
     '  box gets a space there, a text box or an email body keeps it. In Options, "Combine / custom…" edits this piece by piece.',
+    '  "kind": how the field takes the value (the picker sets it from the field it sees; left out = decided by the field):',
+    '    "text"     type the value into it (a text box, a tick box)',
+    '    "menu"     a dropdown: open it, read its entries and pick the one that fits the value (the same text, else the',
+    '               only entry that starts with it, contains it, or holds all its words: "Lane" picks "Lane, Alex").',
+    '               Nothing is typed into the menu. When no entry fits, it is tried again only once the value changes.',
+    '    "suggest"  a box that suggests while you type: type the value, then pick the suggestion that fits it',
     '',
     'RULES (only when): a target, click or source applies only while its rule is true.',
     '  One condition:  "when": { "question": "Are you the patient?", "selected": "No" }',
@@ -928,6 +934,31 @@
   // The list options that fit the value.
   const optionsFitting = (options, value, match) => (options || []).filter((o) => optionFits(o, value, match));
 
+  // The menu entry for a value: the same text, else the only entry that starts with it, else the
+  // only one that contains it, else the only one holding all its words. -1 = none (or no single one).
+  function bestOption(options, value) {
+    const list = (options || []).map((o) => String(o ?? ''));
+    const v = normLabel(value);
+    if (!v) return -1;
+    const exact = list.findIndex((o) => normLabel(o) === v);
+    if (exact >= 0) return exact;
+    for (const match of ['start', 'contains', 'word']) {
+      const hits = list.map((o, i) => (optionFits(o, value, match) ? i : -1)).filter((i) => i >= 0);
+      if (hits.length === 1) return hits[0];
+      if (hits.length > 1) return -1;   // several fit: don't guess
+    }
+    return -1;
+  }
+
+  // How a target field takes its value: 'text', 'menu', 'suggest', or 'auto' (decided by the field).
+  const TARGET_KINDS = [
+    { id: 'auto', name: 'Decided by the field' },
+    { id: 'text', name: 'Text box (type the value)' },
+    { id: 'menu', name: 'Menu (pick one of its entries)' },
+    { id: 'suggest', name: 'Box with suggestions (type, then pick one)' },
+  ];
+  const targetKind = (t) => (isObject(t) && ['text', 'menu', 'suggest'].includes(t.kind) ? t.kind : 'auto');
+
   // The kind of an "if" test: 'all', 'any', 'list', 'equals', 'contains', 'matches' or 'has'.
   function testKind(c) {
     if (!isObject(c)) return null;
@@ -1128,7 +1159,7 @@
 
   root.FieldBridgeLib = {
     clickIdentity, targetIndex, clickIndex,
-    testKind, testHolds, describeTest, usesList, optionFits, LIST_COUNTS, LIST_MATCHES,
+    testKind, testHolds, describeTest, usesList, optionFits, LIST_COUNTS, LIST_MATCHES, bestOption, TARGET_KINDS, targetKind,
     normLabel, normalizeMapping, templateNames, renderTemplate, applyTransforms, formatDate, parseDate,
     parseSimpleValue, buildSimpleValue, valueToWays, waysToValue, cleanWhen, whenKey, describeWhen, fieldKey, clickKind, describeClick, GUIDE,
     condKind, cleanCond, whenConds, describeCond,

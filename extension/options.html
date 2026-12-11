@@ -47,6 +47,7 @@
 
     /* transform editor */
     .map-table td.tx { white-space: nowrap; }
+    select.kind-sel { display: block; margin-top: 4px; font-size: 12px; max-width: 100%; }
     .tx-btn { max-width: 220px; overflow: hidden; text-overflow: ellipsis; text-align: left; }
     .tx-btn.open { border-color: var(--accent); color: var(--accent); }
     .map-table tr.tx-row > td { background: var(--bg); }
@@ -199,7 +200,7 @@
     <p class="help">Fields to fill in the target app, found by their label text. Pick which source fills each one, and an optional backup used when that source has no data yet. Changes save immediately, together with any edits in the JSON box below. To put a value together from several sources and your own text (new lines included), choose <b>Combine / custom…</b> under Fill with.</p>
     <div class="table-wrap">
       <table id="targets" class="map-table">
-        <thead><tr><th>Field label</th><th>Page</th><th>Fill with</th><th>Backup</th><th>Only when</th><th>Transform</th><th></th></tr></thead>
+        <thead><tr><th title="The label of the field, and how it takes the value: typed, picked from its menu, or typed and picked from its suggestions">Field label and kind</th><th>Page</th><th>Fill with</th><th>Backup</th><th>Only when</th><th>Transform</th><th></th></tr></thead>
         <tbody></tbody>
       </table>
     </div>

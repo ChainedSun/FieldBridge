@@ -189,6 +189,15 @@ function targetRow(t, i, names) {
     if (v) m.targets[i].label = v; else delete m.targets[i].label;
   }));
 
+  // How the field takes the value (the picker sets it from what it sees).
+  const kind = el('select', { class: 'kind-sel', title: 'How this field takes the value' });
+  for (const k of Lib.TARGET_KINDS) kind.append(el('option', { value: k.id, textContent: k.name }));
+  kind.value = Lib.targetKind(t);
+  kind.addEventListener('change', () => commit((m) => {
+    if (kind.value === 'auto') delete m.targets[i].kind; else m.targets[i].kind = kind.value;
+  }));
+  const labelCell = () => el('td', {}, [label, kind]);
+
   const page = el('input', { type: 'text', value: t.url || '', placeholder: 'any page' });
   page.addEventListener('change', () => commit((m) => { m.targets[i].url = page.value.trim(); }));
 
@@ -233,7 +242,7 @@ function targetRow(t, i, names) {
     });
     const fallbacks = ways.length - 1;
     return el('tr', {}, [
-      el('td', {}, label), el('td', {}, page),
+      labelCell(), el('td', {}, page),
       el('td', {}, [btn, el('div', { class: 'combine-switch' }, toSource)]),
       el('td', { class: 'help', textContent: fallbacks ? `${fallbacks} fallback${fallbacks > 1 ? 's' : ''} (in Combine)` : '—' }),
       whenCell(t, i), transformCell(t, i), actions,
@@ -244,7 +253,7 @@ function targetRow(t, i, names) {
       el('code', { textContent: JSON.stringify(t.value) }),
       el('div', { class: 'help', textContent: 'Combined value with several fallbacks: edit it in the JSON below.' }),
     ]);
-    return el('tr', {}, [el('td', {}, label), el('td', {}, page), cell, whenCell(t, i), transformCell(t, i), actions]);
+    return el('tr', {}, [labelCell(), el('td', {}, page), cell, whenCell(t, i), transformCell(t, i), actions]);
   }
 
   const fill = sourceSelect(names, parsed.fill, { emptyText: '— choose —', withCustom: true });
@@ -264,7 +273,7 @@ function targetRow(t, i, names) {
   backup.addEventListener('change', save);
 
   return el('tr', {}, [
-    el('td', {}, label),
+    labelCell(),
     el('td', {}, page),
     el('td', {}, fill),
     el('td', {}, backup),

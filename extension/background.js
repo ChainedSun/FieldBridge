@@ -108,6 +108,9 @@ async function broadcastMapping(m) {
 // The picker sends either a label or a selector; the other one is dropped so the entry stays
 // unambiguous. Options added by hand (allowEmpty, occurrence, transform) are kept.
 function placeOf(entry) {
+  if (entry.question) return { question: entry.question };
+  if (entry.group) return { group: entry.group };
+  if (entry.checkbox) return { checkbox: entry.checkbox };
   if (entry.after) return { after: entry.after, ...(entry.occurrence > 1 ? { occurrence: entry.occurrence } : {}) };
   return entry.label ? { label: entry.label } : { selector: entry.selector };
 }
@@ -171,11 +174,13 @@ async function upsertTarget(target) {
   // The same field with the same rule ("when") is the same target; another rule is another target.
   const idx = Lib.targetIndex(m.targets, target);
   const when = Lib.cleanWhen(target.when);
-  const entry = { url, ...placeOf(target), value: target.value, ...(when ? { when } : {}) };
+  const kind = ['text', 'menu', 'suggest'].includes(target.kind) ? target.kind : null;
+  const entry = { url, ...placeOf(target), value: target.value, ...(kind ? { kind } : {}), ...(when ? { when } : {}) };
   if (idx >= 0) {
     // value undefined = keep the current one (the picker's "Keep current value").
-    const { label, selector, when: oldWhen, ...extra } = m.targets[idx];
+    const { label, selector, when: oldWhen, kind: oldKind, ...extra } = m.targets[idx];
     m.targets[idx] = { ...entry, ...extra, value: target.value !== undefined ? target.value : extra.value, url };
+    if (target.kind === undefined && oldKind) m.targets[idx].kind = oldKind;
   } else {
     m.targets.push(entry);
   }
