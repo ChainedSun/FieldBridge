@@ -318,6 +318,30 @@ $('pickTarget').addEventListener('click', () => startPicker('target'));
 $('pickClick').addEventListener('click', () => startPicker('click'));
 $('options').addEventListener('click', (e) => { e.preventDefault(); chrome.runtime.openOptionsPage(); });
 
+// PDF check: how this tab's frames are built (no page text in it), to share when PDF text can't be read.
+$('pdfCheck').addEventListener('click', async (e) => {
+  e.preventDefault();
+  const tab = await activeTab();
+  if (!tab || tab.id == null) return;
+  let frames = [{ frameId: 0, parentFrameId: -1, url: tab.url }];
+  try { frames = (await chrome.webNavigation.getAllFrames({ tabId: tab.id })) || frames; } catch { /* top only */ }
+  const site = (url) => { try { const u = new URL(url); return u.protocol === 'http:' || u.protocol === 'https:' ? u.protocol + '//' + u.host : u.protocol; } catch { return '?'; } };
+  const out = [`FieldBridge ${chrome.runtime.getManifest().version} PDF check: ${frames.length} frame(s) in this tab`];
+  for (const f of frames) {
+    const r = await chrome.tabs.sendMessage(tab.id, { type: 'pdfCheck' }, { frameId: f.frameId }).catch(() => null);
+    out.push('', `--- frame ${f.frameId} (inside ${f.parentFrameId}) ${site(f.url)}`);
+    if (!r || !r.ok) { out.push('FieldBridge is NOT running in this frame (it cannot see inside it).'); continue; }
+    for (const [k, v] of Object.entries(r.result)) {
+      if (v === null || (Array.isArray(v) && !v.length)) continue;
+      if (Array.isArray(v)) { out.push(`${k}:`); v.forEach((x) => out.push('   ' + x)); } else out.push(`${k}: ${v}`);
+    }
+  }
+  const box = $('pdfReport');
+  box.hidden = false;
+  box.value = out.join('\n');
+  box.select();
+});
+
 $('fillNow').addEventListener('click', async () => {
   setResult('Filling…');
   const replies = await toEachFrame({ type: 'fillNow' });

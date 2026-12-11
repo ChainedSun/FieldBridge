@@ -267,6 +267,107 @@
     return null;
   }
 
+  // ---------------------------------------------------------------- PDF check (popup)
+
+  // How this frame is built, to find out why PDF text can't be read or picked. It never holds the
+  // page's text: only element names, counts, sizes and the frame's site (no path), so the report
+  // can be shared safely.
+  function pdfCheck() {
+    const short = (v, n = 24) => String(v || '').slice(0, n);
+    const nameOf = (el) => {
+      if (!el || el.nodeType !== Node.ELEMENT_NODE) return el ? `#${el.nodeName}` : '-';
+      const cls = typeof el.className === 'string' ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 3).map((c) => short(c, 30)) : [];
+      return el.localName + (el.id ? '#' + short(el.id) : '') + (cls.length ? '.' + cls.join('.') : '');
+    };
+    const pathOf = (el) => {
+      const parts = [];
+      for (let e = el, i = 0; e && i < 7; i++) {
+        parts.unshift(nameOf(e));
+        if (e.parentElement) e = e.parentElement;
+        else { const root = e.getRootNode && e.getRootNode(); if (root && root.host) { parts.unshift('(shadow)'); e = root.host; } else break; }
+      }
+      return parts.join(' > ');
+    };
+    const site = (url) => { try { const u = new URL(url, location.href); return u.protocol === 'http:' || u.protocol === 'https:' ? u.protocol + '//' + u.host : u.protocol; } catch { return '?'; } };
+    const all = document.querySelectorAll('*');
+
+    // Shadow roots: open ones the page can see, closed ones only the extension can.
+    let open = 0, closed = 0;
+    const shadowHosts = [];
+    for (const el of all) {
+      if (el.shadowRoot) { open++; if (shadowHosts.length < 5) shadowHosts.push(nameOf(el) + ' (open)'); continue; }
+      let root = null;
+      try { root = chrome.dom && chrome.dom.openOrClosedShadowRoot ? chrome.dom.openOrClosedShadowRoot(el) : null; } catch { root = null; }
+      if (root) { closed++; if (shadowHosts.length < 5) shadowHosts.push(nameOf(el) + ' (closed)'); }
+    }
+
+    // Text placed by position.
+    let placed = 0;
+    const placedParents = new Map();
+    let n = 0;
+    for (const el of all) {
+      if (++n > 20000) break;
+      if (el.children.length || !el.textContent.trim()) continue;
+      const pos = getComputedStyle(el).position;
+      if (pos !== 'absolute' && pos !== 'fixed') continue;
+      placed++;
+      const par = el.parentElement;
+      if (par) placedParents.set(par, (placedParents.get(par) || 0) + 1);
+    }
+    const busiest = [...placedParents].sort((a, b) => b[1] - a[1]).slice(0, 3)
+      .map(([el, c]) => `${c} pieces in ${pathOf(el)} (pointer-events: ${getComputedStyle(el).pointerEvents})`);
+
+    // What is under the middle of the biggest picture (canvas / img / svg) and of the window.
+    const pics = [...document.querySelectorAll('canvas, img, svg')].map((el) => ({ el, r: el.getBoundingClientRect() }))
+      .filter((p) => p.r.width > 200 && p.r.height > 200).sort((a, b) => b.r.width * b.r.height - a.r.width * a.r.height);
+    const stackAt = (x, y) => { try { return document.elementsFromPoint(x, y).slice(0, 6).map((el) => `${nameOf(el)} [pe:${getComputedStyle(el).pointerEvents}${el.textContent.trim() ? ', text' : ''}]`); } catch { return []; } };
+    const big = pics[0];
+
+    // The text you selected before running the check: where it sits (no text).
+    const sel = window.getSelection();
+    let selection = 'nothing selected in this frame';
+    if (sel && sel.rangeCount && !sel.isCollapsed) {
+      const r = sel.getRangeAt(0);
+      const at = r.commonAncestorContainer.nodeType === Node.ELEMENT_NODE ? r.commonAncestorContainer : r.commonAncestorContainer.parentElement;
+      const box = r.getBoundingClientRect();
+      selection = `${sel.toString().length} characters, in ${pathOf(at)}; position ${getComputedStyle(at).position}; box ${Math.round(box.width)}x${Math.round(box.height)}`
+        + (at.closest && at.closest(PDF_MARK) ? '; inside text FieldBridge reads as PDF' : '');
+    }
+    // A selection inside a shadow root does not show in getSelection() of the page.
+    let shadowSel = '';
+    for (const el of all) {
+      const root = el.shadowRoot || (chrome.dom && chrome.dom.openOrClosedShadowRoot ? (() => { try { return chrome.dom.openOrClosedShadowRoot(el); } catch { return null; } })() : null);
+      if (root && typeof root.getSelection === 'function') {
+        const s2 = root.getSelection();
+        if (s2 && !s2.isCollapsed) { shadowSel = `${s2.toString().length} characters selected inside the shadow root of ${nameOf(el)}`; break; }
+      }
+    }
+
+    const lines = tidyPdfText();
+    return {
+      frame: (IS_TOP ? 'top page' : 'frame') + ' ' + site(location.href) + (document.contentType && document.contentType !== 'text/html' ? ` (${document.contentType})` : ''),
+      size: `${innerWidth}x${innerHeight}`,
+      elements: all.length,
+      selection,
+      shadowSelection: shadowSel || null,
+      pdfTextRead: `${lines} lines in ${document.querySelectorAll(PDF_MARK).length} layer(s)`,
+      textLayerClasses: document.querySelectorAll(PDF_LAYER).length,
+      placedTextPieces: placed,
+      busiestPlacedText: busiest,
+      svgText: document.querySelectorAll('svg text, svg tspan').length,
+      canvases: [...document.querySelectorAll('canvas')].slice(0, 6).map((c) => `${c.width}x${c.height}`),
+      bigPicture: big ? `${nameOf(big.el)} ${Math.round(big.r.width)}x${Math.round(big.r.height)}` : null,
+      underBigPicture: big ? stackAt(big.r.left + big.r.width / 2, big.r.top + big.r.height / 2) : [],
+      underWindowMiddle: stackAt(innerWidth / 2, innerHeight / 2),
+      embeds: [...document.querySelectorAll('embed, object')].map((e) => `${e.localName} type=${short(e.type, 40)} ${site(e.src || e.data)}`),
+      iframes: [...document.querySelectorAll('iframe, frame')].slice(0, 12).map((f) => {
+        const r = f.getBoundingClientRect();
+        return `${nameOf(f)} ${site(f.src || 'about:blank')}${f.hasAttribute('srcdoc') ? ' (srcdoc)' : ''}${f.hasAttribute('sandbox') ? ` sandbox="${short(f.getAttribute('sandbox'), 80)}"` : ''} ${Math.round(r.width)}x${Math.round(r.height)}`;
+      }),
+      shadowRoots: `${open} open, ${closed} closed` + (shadowHosts.length ? ': ' + shadowHosts.join(', ') : ''),
+    };
+  }
+
   // The element that counts as a "line" for a piece of text: a whole PDF text layer, else the
   // nearest list line, paragraph, cell or block.
   const lineOf = (el) => (el && (el.closest(PDF_MARK) || el.closest(LINE))) || null;
@@ -3212,6 +3313,9 @@
         refreshMapping(true)
           .then((r) => pageStatus().then((result) => sendResponse({ ok: true, result, mappingError: r.ok ? null : r.error })));
         return true;
+      case 'pdfCheck':
+        try { sendResponse({ ok: true, result: pdfCheck() }); } catch (e) { sendResponse({ ok: true, result: { frame: location.protocol, error: String(e && e.message) } }); }
+        return false;
       case 'mappingChanged':
         if (msg.mapping) applyMapping(msg.mapping);
         return false;

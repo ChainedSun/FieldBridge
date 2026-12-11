@@ -91,6 +91,7 @@
   </div>
   <div id="result"></div>
   <div id="pdf" hidden style="font-size:12px"></div>
+  <textarea id="pdfReport" hidden readonly title="Select some PDF text on the page first, then click PDF check. This report has no text from the page: copy it and send it." style="width:100%;height:160px;font:11px monospace;min-height:0"></textarea>
   <label class="view">Conditions
     <select id="ruleView" title="How much of each rule to show (click a rule to open or close it yourself)">
       <option value="none">closed (click a rule to open it)</option>
@@ -111,7 +112,7 @@
   <ul class="items" id="clicks"></ul>
   </div>
 
-  <div class="foot"><a href="#" id="options">Options, rules &amp; stored data</a><span id="updated"></span></div>
+  <div class="foot"><a href="#" id="options">Options, rules &amp; stored data</a> · <a href="#" id="pdfCheck" title="Select some text in the PDF first, then click: a report of how the page is built (no page text in it)">PDF check</a><span id="updated"></span></div>
   <script src="mapping.js"></script>
   <script src="popup.js"></script>
 </body>
