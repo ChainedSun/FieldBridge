@@ -1,12 +1,15 @@
 {
   "manifest_version": 3,
   "name": "FieldBridge",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "description": "Captures text from chosen page elements into a local FieldBridge server and fills chosen fields with it in another browser.",
   "permissions": [
     "storage",
     "webNavigation",
-    "contextMenus"
+    "contextMenus",
+    "offscreen",
+    "clipboardRead",
+    "clipboardWrite"
   ],
   "host_permissions": [
     "http://localhost/*"
@@ -69,6 +72,9 @@
     },
     "pickClick": {
       "description": "Pick click"
+    },
+    "readPdf": {
+      "description": "Read PDF text"
     },
     "openOptions": {
       "description": "Open the settings in a new tab"

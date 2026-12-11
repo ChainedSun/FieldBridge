@@ -123,6 +123,48 @@ async function upsertSource(name, source) {
   return saveMapping(m);
 }
 
+// A PDF template: create it or change its words (startsWith / contains), and add or replace one
+// of its sources. Whatever else the template or that source holds is kept.
+async function upsertPdfTemplate({ template, fits, sourceName, source }) {
+  const m = await getMapping(true);
+  const name = String(template || '').trim();
+  if (!name) throw new Error('A PDF template needs a name.');
+  const tpl = m.pdfTemplates[name] || { startsWith: '', contains: '', sources: {} };
+  if (fits) {
+    for (const k of ['startsWith', 'contains']) if (fits[k] !== undefined) tpl[k] = String(fits[k]).trim();
+  }
+  if (sourceName) {
+    const old = tpl.sources[sourceName] || {};
+    const { label, after, until, occurrence, ...extra } = old;
+    tpl.sources[sourceName] = { ...(source.after ? { after: source.after } : { label: source.label || '' }),
+      ...(source.until ? { until: source.until } : {}), ...(source.occurrence > 1 ? { occurrence: source.occurrence } : {}), ...extra };
+  }
+  m.pdfTemplates[name] = tpl;
+  return saveMapping(m);
+}
+
+// ------------------------------------------------------------------ clipboard
+
+// Reading a PDF preview that keeps its text out of the page (Outlook) goes through the clipboard:
+// the page copies the text, and this reads it in an offscreen page (only extension pages may).
+// It stays on this computer. 'write' puts back what was on the clipboard before.
+async function clipboard(op, text) {
+  if (!chrome.offscreen) throw new Error('This Chrome cannot read the clipboard for extensions.');
+  const has = chrome.runtime.getContexts
+    ? (await chrome.runtime.getContexts({ contextTypes: ['OFFSCREEN_DOCUMENT'] })).length > 0
+    : false;
+  if (!has) {
+    try {
+      await chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['CLIPBOARD'], justification: 'Read the PDF text the page copied' });
+    } catch (e) {
+      if (!/single offscreen/i.test(String(e && e.message))) throw e;
+    }
+  }
+  const r = await chrome.runtime.sendMessage({ type: 'offscreenClipboard', op, text });
+  if (!r || !r.ok) throw new Error((r && r.error) || 'Could not use the clipboard.');
+  return r.text;
+}
+
 async function upsertTarget(target) {
   const m = await getMapping(true);
   const url = target.url || '';
@@ -180,6 +222,16 @@ async function runAction(action, tab) {
         return false;   // FieldBridge doesn't run on this page (e.g. a chrome:// page)
       }
     }
+    case 'readPdf': {
+      // The frame where the key was pressed had no PDF: ask every frame (the first with one reads it).
+      if (tabId == null) return false;
+      let frames = [{ frameId: 0 }];
+      try { frames = (await chrome.webNavigation.getAllFrames({ tabId })) || frames; } catch { /* top frame only */ }
+      const replies = await Promise.all(frames.map((f) =>
+        chrome.tabs.sendMessage(tabId, { type: 'readPdf' }, { frameId: f.frameId }).catch(() => null)));
+      if (!replies.some((r) => r && r.ok && r.result)) await say('Read PDF text: no PDF found on this page.', true);
+      return true;
+    }
     case 'fillNow': {
       if (tabId == null) return false;
       let frames = [{ frameId: 0 }];
@@ -219,6 +271,8 @@ const handlers = {
   upsertSource: (msg) => upsertSource(msg.name, msg.source),
   upsertTarget: (msg) => upsertTarget(msg.target),
   upsertClick: (msg) => upsertClick(msg.click),
+  upsertPdfTemplate: (msg) => upsertPdfTemplate(msg),
+  clipboard: (msg) => clipboard(msg.op, msg.text),
   getData: () => api('GET', '/data'),
   pushData: (msg) => api('POST', '/data', { fields: msg.fields, source: msg.source || '' }),
   clearData: () => api('DELETE', '/data'),

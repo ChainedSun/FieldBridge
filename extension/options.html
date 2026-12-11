@@ -33,6 +33,12 @@
     .map-table td.actions, .map-table td.narrow { width: 1%; white-space: nowrap; }
     .map-table td.center { text-align: center; }
     .map-table .used { color: var(--muted); font-size: 12px; }
+    label.tick { display: inline-flex; gap: 5px; align-items: center; font-size: 13px; }
+    .pdf-tpl { border: 1px solid var(--line); border-radius: 8px; padding: 10px; margin-top: 10px; }
+    .pdf-head { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; margin-bottom: 6px; }
+    .pdf-head label { display: flex; flex-direction: column; gap: 2px; font-size: 12px; color: var(--muted); flex: 1; min-width: 160px; }
+    .pdf-head label input { width: 100%; box-sizing: border-box; }
+    .warn-text { color: var(--bad); }
 
     .map-table td.when { min-width: 170px; }
     .map-table td.when select, .map-table td.when input { margin-bottom: 3px; }
@@ -171,6 +177,20 @@
     <div class="row">
       <button id="addSource">Add source</button>
       <span id="sourcesStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>PDF templates</h2>
+    <p class="help">Values read from the text of a PDF instead of a web page: one template per kind of PDF (a referral, an intake form…). A template is used for a PDF when the PDF <b>starts with</b> its words (the title and first line, as many words as you like) or <b>contains</b> them; both filled = both must fit. Its values work like sources: the text after a <b>label</b>, or after <b>words anywhere</b> in a line, up to the end of the line or to <b>value ends before</b>. They are stored under their names, the same names targets fill from, so <code>{patientName}</code> is filled whether it came from a page or a PDF. Easiest: <b>Pick source</b>, click the PDF, and click its values in the panel. In previews that keep the text out of the page (Outlook), use the <b>Read PDF text</b> button over the preview, or its shortcut (Shortcuts above). Nothing is sent anywhere but your FieldBridge server.</p>
+    <div class="row">
+      <label class="tick"><input type="checkbox" id="pdfButton"> Show the <b>Read PDF text</b> button over PDF previews</label>
+      <label class="tick"><input type="checkbox" id="pdfReadOnClick"> Read a PDF preview the first time I click on it</label>
+    </div>
+    <div id="pdfTemplates"></div>
+    <div class="row">
+      <button id="addPdfTemplate">Add PDF template</button>
+      <span id="pdfStatus" class="status"></span>
     </div>
   </section>
 

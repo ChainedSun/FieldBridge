@@ -12,7 +12,9 @@
   const Lib = globalThis.FieldBridgeLib;
   const { normLabel } = Lib;
   // shortcuts: action id -> key combo, e.g. { "fillNow": "Ctrl+Shift+F" } (set in Options -> Shortcuts).
-  const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {} };
+  // pdfButton: show "Read PDF text" over PDF previews that keep their text out of the page (Outlook);
+  // pdfReadOnClick: read such a preview the first time it is clicked.
+  const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {}, pdfButton: true, pdfReadOnClick: false };
 
   let settings = { ...DEFAULTS };
   let mapping = Lib.normalizeMapping({});
@@ -447,6 +449,496 @@
     return r ? { node: r.startContainer, offset: r.startOffset } : null;
   }
 
+  // ---------------------------------------------------------------- PDF templates
+
+  // A PDF template reads values from a PDF's text (mapping.pdfTemplates; see the guide). The text
+  // comes from the page's PDF text layers (PDF.js pages, FieldBridge's own viewer) or, for previews
+  // that keep it out of the page (Outlook draws pictures of the pages), by selecting all and
+  // copying, the way Ctrl+A, Ctrl+C would. That needs a click or a key press: the "Read PDF text"
+  // button over the preview, its shortcut, or clicking the PDF in Pick source.
+  const PDF_PREVIEW = '[class*="pdfviewer" i], [class*="pdfcontent" i], [class*="pdf-viewer" i], [class*="pdfpreview" i], [class*="pdf-preview" i]';
+  // text: the PDF text read in this frame; preview / key: the preview it was copied from and what
+  // it showed then (null for text layers); chosen: a template picked by hand for that text.
+  const pdf = { text: '', preview: null, key: '', chosen: null, busy: false, tried: null };
+  const pdfTemplateNames = () => Object.keys(mapping.pdfTemplates || {});
+
+  // A text layer's text with the line breaks FieldBridge added (innerText would put every placed piece on a line of its own).
+  function layerText(layer) {
+    let out = '';
+    const walker = document.createTreeWalker(layer, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    let n;
+    while ((n = walker.nextNode())) {
+      if (n.nodeType === Node.TEXT_NODE) out += n.nodeValue;
+      else if (n.localName === 'br') out += '\n';
+    }
+    return out;
+  }
+
+  // The PDF text this page shows as text: its form fields (FieldBridge's viewer lists them), then each page.
+  function layersText() {
+    if (!document.body || !tidyPdfText()) return '';
+    const fields = document.querySelector('[data-fb-pdf-fields]');
+    const parts = fields && isVisible(fields) ? [fields.innerText] : [];
+    for (const l of document.querySelectorAll(PDF_MARK)) {
+      if (!l.parentElement || !l.parentElement.closest(PDF_MARK)) parts.push(layerText(l));
+    }
+    return parts.join('\n').trim() ? parts.join('\n') : '';
+  }
+
+  // A shown PDF preview that keeps its text out of the page: a PDF viewer box with big pictures and no text.
+  function findPdfPreview() {
+    if (!document.body) return null;
+    for (const box of document.querySelectorAll(PDF_PREVIEW)) {
+      if (box.parentElement && box.parentElement.closest(PDF_PREVIEW)) continue;   // the outermost one
+      if (!isVisible(box)) continue;
+      const big = [...box.querySelectorAll('canvas, img')].some((p) => { const r = p.getBoundingClientRect(); return r.width > 150 && r.height > 150; });
+      if (!big) continue;
+      const layer = box.querySelector(PDF_MARK + ', ' + PDF_LAYER);
+      if (layer && /[\p{L}\p{N}]/u.test(layer.textContent)) continue;   // its text is in the page: read directly
+      return box;
+    }
+    return null;
+  }
+
+  // What the preview shows, to notice another PDF in the same box.
+  function previewKey(box) {
+    const img = box.querySelector('img[src]');
+    const pages = box.querySelectorAll('canvas, img').length;
+    return (img ? img.getAttribute('src').slice(0, 200) : '') + '|' + pages;
+  }
+
+  const pdfInFrame = () => !!(findPdfPreview() || layersText());
+
+  // Is the point on a PDF (its text layer or a preview)?
+  function pdfAtPoint(x, y) {
+    const inside = (el) => { const r = el.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; };
+    if (tidyPdfText() && [...document.querySelectorAll(PDF_MARK)].some(inside)) return true;
+    const box = findPdfPreview();
+    return !!box && inside(box);
+  }
+
+  // The PDF text to read templates from right now: the text layers, or text copied from the
+  // preview while that preview still shows the same PDF.
+  function currentPdfText() {
+    const fromLayers = layersText();
+    if (fromLayers) return fromLayers;
+    if (!pdf.text) return '';
+    if (pdf.preview && (!pdf.preview.isConnected || previewKey(pdf.preview) !== pdf.key)) { pdf.text = ''; return ''; }
+    return pdf.text;
+  }
+
+  // The template that reads this text: one chosen by hand for it, else the first whose words fit.
+  function pdfTemplateOf(text) {
+    if (pdf.chosen && pdf.chosen.text === text && mapping.pdfTemplates[pdf.chosen.template]) return pdf.chosen.template;
+    return Lib.pdfTemplateFor(mapping, text);
+  }
+
+  function pdfValuesNow() {
+    if (!settings.captureEnabled || !pdfTemplateNames().length) return {};
+    const text = currentPdfText();
+    const name = text && pdfTemplateOf(text);
+    return name ? Lib.readPdfTemplate(mapping.pdfTemplates[name], text) : {};
+  }
+
+  // A key press with Ctrl, as the page's own handlers see it.
+  function sendCtrlKey(el, key, code, keyCode) {
+    for (const type of ['keydown', 'keyup']) {
+      const e = new KeyboardEvent(type, { key, code, ctrlKey: true, bubbles: true, cancelable: true, composed: true, view: window });
+      for (const k of ['keyCode', 'which']) { try { Object.defineProperty(e, k, { get: () => keyCode }); } catch { /* read-only */ } }
+      el.dispatchEvent(e);
+    }
+  }
+
+  async function clipboardText() {
+    const r = await send({ type: 'clipboard', op: 'read' });
+    return r.ok ? String(r.result ?? '') : null;
+  }
+
+  // Copies the preview's text the way Ctrl+A, Ctrl+C on it would, and catches it: from the copy
+  // event, from a selection in the page, or from the clipboard (only if it changed). What was on
+  // the clipboard before is put back. '' when nothing came.
+  async function copyPdfText(box) {
+    const before = await clipboardText();
+    let caught = '';
+    const onCopy = (e) => {
+      try { const t = e.clipboardData && e.clipboardData.getData('text/plain'); if (t && t.trim()) caught = t; } catch { /* not readable */ }
+    };
+    window.addEventListener('copy', onCopy);   // on window: after the page's own copy handler
+    const had = document.activeElement;
+    const spot = box.querySelector('[class*="pagetext" i][tabindex]') || box.querySelector('[tabindex]:not([tabindex="-1"])')
+      || box.querySelector('[tabindex]') || box;
+    try {
+      try { spot.focus({ preventScroll: true }); } catch { /* not focusable */ }
+      const at = box.contains(document.activeElement) ? document.activeElement : spot;
+      sendCtrlKey(at, 'a', 'KeyA', 65);
+      await pause(150);
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount && box.contains(sel.anchorNode) && String(sel).trim().length > 10) caught = String(sel);
+      if (!caught) { sendCtrlKey(at, 'c', 'KeyC', 67); await pause(250); }
+      if (!caught) { try { document.execCommand('copy'); } catch { /* not allowed */ } await pause(150); }
+      if (!caught && before !== null) {
+        const after = await clipboardText();
+        if (after && after.trim() && after !== before) caught = after;
+      }
+    } finally {
+      window.removeEventListener('copy', onCopy);
+      try { if (box.contains(window.getSelection()?.anchorNode)) window.getSelection().removeAllRanges(); } catch { /* none */ }
+      try { if (had && had !== document.activeElement && had.focus) had.focus({ preventScroll: true }); } catch { /* gone */ }
+      try { if (document.activeElement === spot && had !== spot) spot.blur(); } catch { /* gone */ }
+    }
+    if (caught && before !== null) {
+      const now = await clipboardText();
+      if (now !== before) await send({ type: 'clipboard', op: 'write', text: before });
+    }
+    return caught.replace(/\r\n?/g, '\n');
+  }
+
+  // Reads the PDF in this frame. panel: always show the PDF panel (else only when no template fits).
+  // clipboard: take what is on the clipboard (the user copied it). Returns false when there is no PDF here.
+  async function readPdfHere({ panel = false, clipboard = false } = {}) {
+    if (pdf.busy) return true;
+    const fromLayers = clipboard ? '' : layersText();
+    if (fromLayers) {
+      pdf.text = fromLayers; pdf.preview = null; pdf.key = '';
+      afterPdfRead(panel);
+      return true;
+    }
+    const box = findPdfPreview();
+    if (!box && !clipboard) return false;
+    pdf.busy = true;
+    showPdfPanel('wait');
+    try {
+      let text = '';
+      if (clipboard) { const t = await clipboardText(); text = t && t.trim() ? t.replace(/\r\n?/g, '\n') : ''; }
+      else text = await copyPdfText(box);
+      pdf.tried = box;
+      if (!text.trim()) { showPdfPanel('fail'); return true; }
+      pdf.text = text;
+      pdf.preview = box;
+      pdf.key = box ? previewKey(box) : '';
+      afterPdfRead(panel);
+    } catch (e) {
+      showPdfPanel('fail');
+      $('.pp-err').textContent = String((e && e.message) || e);
+    } finally {
+      pdf.busy = false;
+    }
+    return true;
+  }
+
+  // Text read: send the template's values, and show the panel (or just say what was read).
+  function afterPdfRead(panel) {
+    const name = pdfTemplateOf(pdf.text);
+    if (settings.captureEnabled) { updateActivity(); scheduleCapture(); }
+    if (panel || !name) { showPdfPanel('main'); return; }
+    hidePdfPanel();
+    const got = Object.values(Lib.readPdfTemplate(mapping.pdfTemplates[name], pdf.text)).filter((v) => v !== null).length;
+    toast(`PDF read with the template "${name}": ${got} value${got === 1 ? '' : 's'}${settings.captureEnabled ? ' sent' : ' (capturing is off)'}.`);
+    watchPdfPreview();
+  }
+
+  // Every second: the "Read PDF text" button over a preview that keeps its text out of the page.
+  function watchPdfPreview() {
+    if (dead || document.hidden) return;
+    const box = settings.pdfButton === false || picker.active ? null : findPdfPreview();
+    if (!box) { if (ui.root) $('.pdfbtn').style.display = 'none'; return; }
+    ensureUi();
+    const btn = $('.pdfbtn');
+    const r = box.getBoundingClientRect();
+    const read = pdf.preview === box && pdf.text && previewKey(box) === pdf.key;
+    const name = read && pdfTemplateOf(pdf.text);
+    btn.textContent = read ? (name ? `PDF: ${name} ✓` : 'PDF read: choose a template') : 'Read PDF text';
+    btn.classList.toggle('done', !!name);
+    const keys = settings.shortcuts && settings.shortcuts.readPdf;
+    btn.title = (read ? 'Show what FieldBridge read from this PDF' : 'Read this PDF\'s text with FieldBridge (it selects all and copies; nothing leaves this computer)')
+      + (keys ? ` — shortcut: ${keys}` : '');
+    btn.style.display = 'block';
+    btn.style.top = Math.max(4, Math.min(window.innerHeight - 40, r.top + 8)) + 'px';
+    btn.style.right = Math.max(4, window.innerWidth - Math.min(window.innerWidth, r.right) + 8) + 'px';
+  }
+
+  // "Read the preview the first time I click on it" (Options): the click allows the copy.
+  document.addEventListener('click', (e) => {
+    if (dead || picker.active || !settings.pdfReadOnClick || isOurs(e)) return;
+    const box = findPdfPreview();
+    if (!box || !box.contains(e.target) || pdf.busy) return;
+    if ((pdf.preview === box && pdf.key === previewKey(box) && pdf.text) || pdf.tried === box) return;
+    readPdfHere({});
+  }, true);
+
+  // ---- the PDF panel
+
+  const pp = { rows: [], pick: null, occurrence: 1, making: false };   // making: "New template…" is chosen
+
+  function setupPdfPanel() {
+    $('.pdfbtn').addEventListener('click', () => {
+      const box = findPdfPreview();
+      if (box && pdf.preview === box && pdf.text && previewKey(box) === pdf.key) showPdfPanel('main');
+      else readPdfHere({});
+    });
+    $('.pp-close').addEventListener('click', hidePdfPanel);
+    $('.pdfpanel').addEventListener('keydown', (e) => { if (e.key === 'Escape') hidePdfPanel(); });
+    $('.pp-retry').addEventListener('click', () => readPdfHere({ panel: true }));
+    $('.pp-clip').addEventListener('click', () => readPdfHere({ panel: true, clipboard: true }));
+    $('.pp-tpl').addEventListener('change', () => {
+      const v = $('.pp-tpl').value;
+      pp.making = v === '__new__';
+      if (!pp.making) pdf.chosen = { text: pdf.text, template: v };
+      pp.pick = null;
+      renderPdfPanel();
+      scheduleCapture();
+    });
+    $('.pp-create').addEventListener('click', createPdfTemplate);
+    $('.pp-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') createPdfTemplate(); });
+    $('.pp-makefit').addEventListener('click', makeTemplateFit);
+    $('.pp-lines').addEventListener('click', onPdfWordClick);
+    for (const sel of ['.pp-label', '.pp-until']) $(sel).addEventListener('input', () => { pp.occurrence = 1; updatePdfPreview(); });
+    $('.pp-anywhere').addEventListener('change', () => { pp.occurrence = 1; updatePdfPreview(); });
+    for (const sel of ['.pp-sname', '.pp-label', '.pp-until']) {
+      $(sel).addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); savePdfSource(); } });
+    }
+    $('.pp-cancel').addEventListener('click', () => { pp.pick = null; renderPdfPanel(); });
+    $('.pp-save').addEventListener('click', savePdfSource);
+  }
+
+  // what: 'wait' (reading), 'fail' (nothing came), 'main' (the text and its template).
+  function showPdfPanel(what) {
+    ensureUi();
+    raiseUi();
+    $('.pdfpanel').hidden = false;
+    $('.pp-wait').hidden = what !== 'wait';
+    $('.pp-fail').hidden = what !== 'fail';
+    $('.pp-main').hidden = what !== 'main';
+    $('.pp-err').textContent = '';
+    if (what === 'main') { pp.pick = null; pp.making = false; renderPdfPanel(); } else $('.pp-count').textContent = '';
+  }
+
+  function hidePdfPanel() {
+    if (ui.root) $('.pdfpanel').hidden = true;
+    pp.pick = null;
+  }
+
+  // The template the panel shows: chosen in its list ('' = none, '__new__' = making one).
+  function panelTemplate() {
+    if (pdf.chosen && pdf.chosen.text === pdf.text) {
+      return pdf.chosen.template === '' || mapping.pdfTemplates[pdf.chosen.template] ? pdf.chosen.template : '';
+    }
+    return Lib.pdfTemplateFor(mapping, pdf.text) || (pdfTemplateNames().length ? '' : '__new__');
+  }
+
+  // The first words of the PDF, as a suggestion for "starts with".
+  const firstWords = (text, max = 60) => {
+    const t = normalize(String(text).split('\n').map(normalize).filter(Boolean).slice(0, 2).join(' '));
+    return t.length > max ? t.slice(0, max).replace(/\s+\S*$/, '') : t;
+  };
+
+  function renderPdfPanel() {
+    const text = pdf.text;
+    pp.rows = Lib.pdfRows(text);
+    $('.pp-count').textContent = `(${pp.rows.length} line${pp.rows.length === 1 ? '' : 's'})`;
+    const names = pdfTemplateNames();
+    const current = pp.making ? '__new__' : panelTemplate();
+    const sel = $('.pp-tpl');
+    sel.textContent = '';
+    const add = (value, label) => { const o = document.createElement('option'); o.value = value; o.textContent = label; sel.append(o); };
+    add('', names.length ? '— choose a template —' : '— no templates yet —');
+    for (const n of names) add(n, n + (Lib.pdfTemplateFits(mapping.pdfTemplates[n], text) ? '  ✓ fits this PDF' : ''));
+    add('__new__', 'New template…');
+    sel.value = current;
+
+    const fit = $('.pp-fit');
+    const tpl = current && current !== '__new__' ? mapping.pdfTemplates[current] : null;
+    const fits = tpl && Lib.pdfTemplateFits(tpl, text);
+    $('.pp-fitrow').hidden = !tpl || fits;
+    if (current === '__new__') {
+      fit.textContent = 'Name the new template and say which PDFs it is for.';
+      fit.className = 'lookup pp-fit';
+    } else if (!tpl) {
+      fit.textContent = names.length ? 'No template fits this PDF. Choose one to read it with, or make a new one.' : 'There are no PDF templates yet: make one with "New template…".';
+      fit.className = 'lookup pp-fit warn';
+    } else if (fits) {
+      fit.textContent = `This template fits this PDF${tpl.startsWith ? ` (it starts with "${tpl.startsWith}")` : ''}${tpl.contains ? `${tpl.startsWith ? ' and' : ' (it'} contains "${tpl.contains}")` : ''}.`;
+      fit.className = 'lookup pp-fit good';
+    } else {
+      fit.textContent = 'Chosen by hand: its words don\'t fit this PDF, so it reads only this one.';
+      fit.className = 'lookup pp-fit warn';
+    }
+    const box = $('.pp-new');
+    box.hidden = current !== '__new__';
+    if (!box.hidden && !$('.pp-starts').value) $('.pp-starts').value = firstWords(text);
+
+    // The values the template reads, and where they are in the text.
+    const vals = $('.pp-values');
+    vals.textContent = '';
+    const hits = [];
+    if (tpl) {
+      const entries = Object.entries(tpl.sources || {});
+      if (!entries.length) vals.append(Object.assign(document.createElement('div'), { className: 'help', textContent: 'This template has no values yet.' }));
+      for (const [name, src] of entries) {
+        const hit = Lib.readPdfSource(pp.rows, src);
+        if (hit) hits.push(hit);
+        const row = document.createElement('div');
+        row.className = 'pp-val';
+        const b = document.createElement('b');
+        b.textContent = name;
+        const v = document.createElement('span');
+        if (!hit) { v.textContent = 'not in this PDF'; v.className = 'miss'; } else v.textContent = hit.value === '' ? '(empty)' : hit.value;
+        row.append(b, v);
+        vals.append(row);
+      }
+    }
+    $('.pp-linehelp').hidden = !tpl;
+    $('.pp-sent').textContent = !tpl ? '' : settings.captureEnabled ? 'Its values are sent to FieldBridge as they are read.' : 'Capturing is off in this browser: values are not sent.';
+
+    // The text, word by word (click one to add it).
+    const lines = $('.pp-lines');
+    lines.textContent = '';
+    pp.rows.forEach((cells, r) => {
+      const line = document.createElement('div');
+      line.className = 'pp-line';
+      cells.forEach((cell, c) => {
+        const span = document.createElement('span');
+        span.className = 'pp-cell';
+        let at = 0;
+        for (const part of cell.split(/(\s+)/)) {
+          if (!part) continue;
+          if (/^\s+$/.test(part)) { span.append(part); at += part.length; continue; }
+          const w = document.createElement('span');
+          w.className = 'pp-w';
+          w.dataset.r = r; w.dataset.c = c; w.dataset.at = at;
+          if (hits.some((h) => h.row === r && h.cell === c && at >= h.at)) w.classList.add('hit');
+          if (pp.pick && pp.pick.row === r && pp.pick.cell === c && at >= pp.pick.at) w.classList.add('chosen');
+          w.textContent = part;
+          span.append(w);
+          at += part.length;
+        }
+        line.append(span);
+      });
+      lines.append(line);
+    });
+    $('.pp-add').hidden = !pp.pick || !tpl;
+    if (pp.pick && tpl) updatePdfPreview();
+  }
+
+  const LABEL_TAIL = /[\s\-–—:?=>|#№*.]+$/;
+  const PDF_MARKER_RE = /^\s*(?:\(?(?:\d{1,3}|[a-zA-Z]|[ivxlcdmIVXLCDM]{1,6})[.)]|[•·◦▪▫‣⁃●○■□*§–—-])\s+/;
+  const camelName = (s) => {
+    const words = String(s).normalize('NFKD').replace(/[^\p{L}\p{N}\s]/gu, ' ').trim().split(/\s+/).filter(Boolean).slice(0, 4);
+    return words.map((w, i) => (i ? w[0].toUpperCase() + w.slice(1).toLowerCase() : w.toLowerCase())).join('') || 'value';
+  };
+
+  // A word in the panel's text was clicked: work out its label (the words before it), and offer to add it.
+  function onPdfWordClick(e) {
+    const w = e.target.closest && e.target.closest('.pp-w');
+    if (!w) return;
+    const tplName = pp.making ? '' : panelTemplate();
+    if (!tplName || tplName === '__new__') {
+      $('.pp-err').textContent = 'Choose a template first (or make one), then click the value again.';
+      return;
+    }
+    $('.pp-err').textContent = '';
+    const r = +w.dataset.r, c = +w.dataset.c, at = +w.dataset.at;
+    const cell = pp.rows[r][c];
+    const before = cell.slice(0, at);
+    let label = before.replace(PDF_MARKER_RE, '').replace(LABEL_TAIL, '').trim();
+    let anywhere = false;
+    if (!label) {
+      // The label stands alone before the value: the piece before it, or the line before.
+      const prev = c > 0 ? pp.rows[r][c - 1] : r > 0 ? pp.rows[r - 1][pp.rows[r - 1].length - 1] : '';
+      label = prev.replace(PDF_MARKER_RE, '').replace(LABEL_TAIL, '').trim();
+    } else if (!/[-–—:?=>|#№]\s*$/.test(before) || label.length > 40) {
+      // No separator after the words (a sentence): the words anywhere in a line, the last few before the value.
+      anywhere = true;
+      label = label.split(/\s+/).slice(-3).join(' ');
+    }
+    pp.pick = { row: r, cell: c, at };
+    const tpl = mapping.pdfTemplates[tplName];
+    const same = Object.entries(tpl.sources || {}).find(([, s]) => Lib.normLabel(s.label || s.after || '') === Lib.normLabel(label));
+    $('.pp-sname').value = same ? same[0] : camelName(label);
+    $('.pp-label').value = label;
+    $('.pp-anywhere').checked = anywhere;
+    $('.pp-until').value = same && same[1].until ? same[1].until : '';
+    const names = $('#pp-names') || ui.root.getElementById('pp-names');
+    names.textContent = '';
+    for (const n of Lib.allSourceNames(mapping)) { const o = document.createElement('option'); o.value = n; names.append(o); }
+    // The same words earlier in the text: say which time they appear.
+    pp.occurrence = 1;
+    const src = pdfDraft();
+    for (let k = 1; k <= 9; k++) {
+      const hit = Lib.readPdfSource(pp.rows, { ...src, occurrence: k });
+      if (!hit) break;
+      if (hit.row === r && hit.cell === c) { pp.occurrence = k; break; }
+      if (hit.row > r) break;
+    }
+    renderPdfPanel();
+    $('.pp-sname').focus();
+    $('.pp-sname').select();
+  }
+
+  // The source the add form describes now.
+  function pdfDraft() {
+    const words = $('.pp-label').value.trim();
+    const src = $('.pp-anywhere').checked ? { after: words } : { label: words };
+    const until = $('.pp-until').value.trim();
+    if (until) src.until = until;
+    if (pp.occurrence > 1) src.occurrence = pp.occurrence;
+    return src;
+  }
+
+  function updatePdfPreview() {
+    const prev = $('.pp-preview');
+    const src = pdfDraft();
+    const hit = (src.label || src.after) ? Lib.readPdfSource(pp.rows, src) : null;
+    prev.textContent = !hit ? 'Not found with these words.' : hit.value === '' ? '(empty)' : hit.value;
+    prev.classList.toggle('dim', !hit);
+  }
+
+  async function savePdfSource() {
+    const tplName = panelTemplate();
+    const name = $('.pp-sname').value.trim();
+    const src = pdfDraft();
+    if (!name || /[{}]/.test(name)) { $('.pp-err').textContent = 'Give the value a name (without { or }).'; return; }
+    if (!src.label && !src.after) { $('.pp-err').textContent = 'Enter the label text (the words before the value).'; return; }
+    const r = await send({ type: 'upsertPdfTemplate', template: tplName, sourceName: name, source: src });
+    if (!r.ok) { $('.pp-err').textContent = r.error; return; }
+    applyMapping(r.result);
+    pp.pick = null;
+    renderPdfPanel();
+    scheduleCapture();
+    toast(`Saved "${name}" in the PDF template "${tplName}".`);
+  }
+
+  async function createPdfTemplate() {
+    const name = $('.pp-name').value.trim();
+    const fits = { startsWith: $('.pp-starts').value.trim(), contains: $('.pp-contains').value.trim() };
+    if (!name) { $('.pp-err').textContent = 'Give the template a name.'; return; }
+    if (mapping.pdfTemplates[name]) { $('.pp-err').textContent = `There is already a template named "${name}".`; return; }
+    const r = await send({ type: 'upsertPdfTemplate', template: name, fits });
+    if (!r.ok) { $('.pp-err').textContent = r.error; return; }
+    applyMapping(r.result);
+    $('.pp-err').textContent = '';
+    $('.pp-name').value = '';
+    $('.pp-starts').value = '';
+    $('.pp-contains').value = '';
+    pdf.chosen = { text: pdf.text, template: name };
+    pp.making = false;
+    renderPdfPanel();
+    scheduleCapture();
+  }
+
+  // "Use this template for PDFs that start like this one": add this PDF's first words to its "starts with".
+  async function makeTemplateFit() {
+    const name = panelTemplate();
+    const tpl = mapping.pdfTemplates[name];
+    if (!tpl) return;
+    const words = firstWords(pdf.text);
+    const startsWith = tpl.startsWith ? `${tpl.startsWith} | ${words}` : words;
+    const r = await send({ type: 'upsertPdfTemplate', template: name, fits: { startsWith } });
+    if (!r.ok) { $('.pp-err').textContent = r.error; return; }
+    applyMapping(r.result);
+    renderPdfPanel();
+  }
+
   // ---------------------------------------------------------------- where a value ends ("until")
 
   // Where the value just read starts on the page ({ node, offset }); set while reading a line.
@@ -778,28 +1270,7 @@
   // every label), or -1. After the label must come a separator ("-", ":", "?"…), the end, or the
   // end of that piece of text (the value is in the next element, as in "Form Name <b>…</b>"):
   // so "Patient" does not match the line "Patient Name- …". bounds = where each piece ends.
-  function labelEndIn(text, want, bounds = []) {
-    let got = '';
-    for (let i = 0; i < text.length; i++) {
-      const c = normLabel(text[i]);
-      if (!c) continue;
-      got += c;
-      if (!want.startsWith(got)) return -1;
-      if (got !== want) continue;
-      let end = i + 1;
-      // A number sign, star or dot between the label and its separator ("Phone Number #: 555-0100",
-      // "Ref No. #: R-12"), or a number sign right before the value ("Alt Phone #555-0101").
-      const sign = text.slice(end).match(/^(?:\s*[#№*.])+(?=\s*[-–—:?=>|])/);
-      if (sign) end += sign[0].length;
-      const hash = !sign && text.slice(end).match(/^\s*[#№]\s*(?=[\p{L}\p{N}])/u);
-      if (hash) return end + hash[0].length;
-      const rest = text.slice(end);
-      if (rest.trim() === '' || /^\s*[-–—:?=>|]/.test(rest)) return end;
-      const pieceEnd = bounds.find((b) => b >= end);
-      return pieceEnd !== undefined && text.slice(end, pieceEnd).trim() === '' ? end : -1;
-    }
-    return -1;
-  }
+  function labelEndIn(text, want, bounds = []) { return Lib.labelEndIn(text, want, bounds); }
 
   // The value of a line: the text after its label (without nested lists); if that is empty, the
   // first line of its nested list. null when the line does not start with the label.
@@ -1377,7 +1848,7 @@
   // Start/stop the observer and poll timer depending on what this page needs.
   function updateActivity() {
     if (dead) return;
-    const hasSources = settings.captureEnabled && pageSources().length > 0;
+    const hasSources = settings.captureEnabled && (pageSources().length > 0 || pdfTemplateNames().length > 0);
     const autoFill = settings.autoFill && (pageTargets().length > 0 || pageClicks().length > 0);
 
     const needObserver = hasSources || autoFill;
@@ -1453,6 +1924,12 @@
       }
       if (send === null || lastSent[name] === send) continue;
       changed[name] = send;
+      any = true;
+    }
+    // Values a PDF template reads from the PDF on this page (a page source of the same name wins).
+    for (const [name, v] of Object.entries(pdfValuesNow())) {
+      if (v === null || now[name] !== undefined || lastSent[name] === v) continue;
+      changed[name] = v;
       any = true;
     }
     if (!any) return;
@@ -2405,13 +2882,35 @@
     button:hover { background: #eceff4; }
     button.primary { background: #2f7cf6; border-color: #2f7cf6; color: #fff; }
     button.primary:hover { background: #1f68da; }
+    .pdfbtn { position: fixed; display: none; pointer-events: auto; z-index: 2; font-size: 12px; padding: 5px 10px;
+              border-radius: 14px; background: #2f7cf6; border-color: #2f7cf6; color: #fff; box-shadow: 0 2px 10px rgba(0,0,0,.3); }
+    .pdfbtn:hover { background: #1f68da; }
+    .pdfbtn.done { background: #18a058; border-color: #18a058; }
+    .pdfpanel { position: fixed; right: 16px; top: 16px; width: 540px; max-width: calc(100vw - 32px);
+                max-height: calc(100vh - 32px); overflow: auto; pointer-events: auto; background: #fff; color: #1d2433;
+                border-radius: 10px; padding: 14px; box-shadow: 0 8px 32px rgba(0,0,0,.35); font-size: 13px; z-index: 3; }
+    .pp-lines { border: 1px solid #c5ccd8; border-radius: 6px; padding: 6px 8px; max-height: 34vh; overflow: auto;
+                font-size: 12px; line-height: 1.55; margin-bottom: 8px; }
+    .pp-line { white-space: pre-wrap; word-break: break-word; }
+    .pp-cell + .pp-cell { margin-left: 2.2em; }
+    .pp-w { cursor: pointer; border-radius: 3px; }
+    .pp-w:hover { background: rgba(47,124,246,.2); }
+    .pp-w.hit { background: rgba(24,160,88,.18); }
+    .pp-w.chosen { background: rgba(47,124,246,.35); }
+    .pp-values { margin: 6px 0 10px; }
+    .pp-val { display: flex; gap: 8px; padding: 2px 0; border-bottom: 1px solid #e3e7ee; }
+    .pp-val b { min-width: 120px; font-weight: 600; }
+    .pp-val .miss { color: #a15c00; }
+    .pp-val span { white-space: pre-wrap; word-break: break-word; flex: 1; }
     .toasts { position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); display: flex;
               flex-direction: column; gap: 6px; align-items: center; pointer-events: none; z-index: 4; }
     .toast { background: #1d2433; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px;
              box-shadow: 0 4px 16px rgba(0,0,0,.3); }
     .toast.error { background: #c62828; }
     @media (prefers-color-scheme: dark) {
-      .panel { background: #1f2430; color: #e6e9ef; }
+      .panel, .pdfpanel { background: #1f2430; color: #e6e9ef; }
+      .pp-lines { border-color: #3a4152; }
+      .pp-val { border-color: #3a4152; }
       input, textarea, select { background: #151922; color: #e6e9ef; border-color: #3a4152; }
       .preview { background: #151922; color: #d5d9e0; }
       .help { color: #9aa3b5; }
@@ -2519,6 +3018,50 @@
         </div>
       </div>
     </div>
+    <button class="pdfbtn" title="Read this PDF's text with FieldBridge">Read PDF text</button>
+    <div class="pdfpanel" hidden>
+      <div class="title">PDF text <span class="help pp-count"></span></div>
+      <div class="pp-wait help" hidden>Reading the PDF…</div>
+      <div class="pp-fail" hidden>
+        <div class="note">FieldBridge could not copy this PDF's text by itself. Click on the PDF, press Ctrl+A and then Ctrl+C,
+          then press <b>Use what I copied</b>. (The text stays on this computer.)</div>
+        <div class="row"><button class="pp-retry">Try again</button><button class="pp-clip primary">Use what I copied</button></div>
+      </div>
+      <div class="pp-main" hidden>
+        <label>Read with <span class="help">(a PDF template: which values to take from PDFs of one kind)</span>
+          <select class="pp-tpl"></select>
+        </label>
+        <div class="lookup pp-fit"></div>
+        <div class="row pp-fitrow" hidden><button class="pp-makefit">Use this template for PDFs that start like this one</button></div>
+        <div class="pp-new when-box" hidden>
+          <label>Template name <input class="pp-name" autocomplete="off" spellcheck="false" placeholder="e.g. Referral"></label>
+          <label>Use it for PDFs that start with <span class="help">(the first words of the PDF, as many as you like; ignoring case, spaces and punctuation)</span>
+            <input class="pp-starts" autocomplete="off" spellcheck="false"></label>
+          <label>… or that contain <span class="help">(optional: words anywhere in the PDF; several with |. Both filled = both must fit)</span>
+            <input class="pp-contains" autocomplete="off" spellcheck="false"></label>
+          <div class="row"><span class="sp"></span><button class="pp-create primary">Create template</button></div>
+        </div>
+        <div class="pp-values"></div>
+        <div class="plabel pp-linehelp">Click a value in the text below to add it to this template.</div>
+        <div class="pp-lines"></div>
+        <div class="pp-add when-box" hidden>
+          <div class="plabel">Add to the template</div>
+          <label>Source name <span class="help">(targets fill it as {name}, the same as a page source of that name)</span>
+            <input class="pp-sname" list="pp-names" autocomplete="off" spellcheck="false" placeholder="e.g. patientName"></label>
+          <datalist id="pp-names"></datalist>
+          <label>Label text <span class="help">(the words right before the value; several: Phone | Callback)</span>
+            <input class="pp-label" autocomplete="off" spellcheck="false"></label>
+          <label class="tick-row"><input type="checkbox" class="pp-anywhere"> The words can be anywhere in a line <span class="help">(the value is the text after them)</span></label>
+          <label>Value ends before <span class="help">(optional: words where the value stops; it may then run over several lines. Empty = the end of the line)</span>
+            <input class="pp-until" autocomplete="off" spellcheck="false" placeholder="end of the line"></label>
+          <div class="plabel">Reads</div>
+          <div class="preview pp-preview"></div>
+          <div class="row"><span class="sp"></span><button class="pp-cancel">Cancel</button><button class="pp-save primary">Save</button></div>
+        </div>
+      </div>
+      <div class="err pp-err"></div>
+      <div class="row"><span class="help pp-sent"></span><span class="sp"></span><button class="pp-close">Close</button></div>
+    </div>
     <div class="toasts"></div>
   `;
 
@@ -2609,6 +3152,7 @@
     $('.more').addEventListener('click', () => savePick({ more: true }));
     $('.ed-done').addEventListener('click', closeEditor);
     $('.ed-tab').addEventListener('click', () => { if (picker.editing) window.open(picker.editing.url, '_blank'); });
+    setupPdfPanel();
   }
 
   function toast(text, isError = false) {
@@ -2877,6 +3421,13 @@
     e.stopImmediatePropagation();
     if (picker.selected && picker.subPick) { pickOption(e); return; }
     if (picker.selected) return; // panel is open; ignore clicks on the page
+    if (picker.mode === 'source' && pdfAtPoint(e.clientX, e.clientY)) {
+      // A PDF: read its text and pick values in the PDF panel, for a PDF template.
+      broadcastPickerStop(false);
+      stopPicker();
+      readPdfHere({ panel: true });
+      return;
+    }
     const el = pickTargetFromEvent(e);
     if (el) { picker.clickPoint = { x: e.clientX, y: e.clientY }; openPanel(el); }
   }
@@ -3023,7 +3574,7 @@
   // Fills the "Fill with" / "Backup" dropdowns and pre-selects the current choice when this
   // field already has a target.
   function setupValueControls() {
-    const names = Object.keys(mapping.sources);
+    const names = Lib.allSourceNames(mapping);
     const fill = $('.fill');
     const backup = $('.backup');
     const existing = findExistingTarget($('.label').value.trim(), $('.url').value.trim());
@@ -3355,6 +3906,10 @@
         refreshMapping(true)
           .then((r) => pageStatus().then((result) => sendResponse({ ok: true, result, mappingError: r.ok ? null : r.error })));
         return true;
+      case 'readPdf':                     // the shortcut, from a frame without a PDF or a Chrome shortcut
+        sendResponse({ ok: true, result: pdfInFrame() });
+        if (pdfInFrame()) readPdfHere({});
+        return false;
       case 'pdfCheck':
         try { sendResponse({ ok: true, result: pdfCheck() }); } catch (e) { sendResponse({ ok: true, result: { frame: location.protocol, error: String(e && e.message) } }); }
         return false;
@@ -3386,6 +3941,7 @@
     if (!action) return;
     e.preventDefault();
     e.stopPropagation();
+    if (action === 'readPdf' && pdfInFrame()) { readPdfHere({}); return; }
     send({ type: 'shortcut', action });
   }, true);
 
@@ -3417,6 +3973,8 @@
         updateActivity();
       }
     }, 1000);
+
+    setInterval(watchPdfPreview, 1000);
 
     // Pick up mapping edits made from the other browser.
     setInterval(() => { if (!dead) refreshMapping(); }, 15000);

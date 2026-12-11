@@ -240,7 +240,7 @@ async function renderStored() {
   if (editingStored !== null) return;
   const [m, d] = await Promise.all([bg({ type: 'getMapping' }), bg({ type: 'getData' })]);
   const fields = (d.ok && d.result && d.result.fields) || {};
-  const names = [...new Set([...Object.keys((m.ok && m.result && m.result.sources) || {}), ...Object.keys(fields)])];
+  const names = [...new Set([...(m.ok && m.result ? globalThis.FieldBridgeLib.allSourceNames(m.result) : []), ...Object.keys(fields)])];
   const valueOf = (n) => { const e = fields[n]; return e === undefined || e === null ? null : typeof e === 'object' ? e.value ?? '' : String(e); };
   renderList($('stored'), $('storedCount'), names, (n) => storedRow(n, valueOf(n), fields[n]));
 }

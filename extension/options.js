@@ -607,7 +607,7 @@ function whenCell(t, i) {
 //   exclude: a shared rule's own name (it can't use itself)
 function ruleEditorRow({ title, colSpan, onSave, onShare, m, exclude, help }) {
   const st = ruleOpen;
-  const sourceNames = Object.keys(m.sources);
+  const sourceNames = Lib.allSourceNames(m);
   const ruleNames = Object.keys(m.rules).filter((n) => n !== exclude);
   const tree = el('div');
   const words = el('div', { class: 'rule-words' });
@@ -1255,6 +1255,7 @@ function stepEditor(opts) {
 
 function renderTables() {
   renderSourcesTable();
+  renderPdfTemplates();
   renderTargetsTable();
   renderClicksTable();
   renderFormatsTable();
@@ -1269,7 +1270,7 @@ function renderTargetsTable() {
     tbody.append(el('tr', {}, el('td', { class: 'empty', colSpan: 7, textContent: 'The mapping JSON below is not valid; fix it to edit targets here.' })));
     return;
   }
-  const names = Object.keys(m.sources);
+  const names = Lib.allSourceNames(m);
   if (!m.targets.length) {
     if (txOpen && txOpen.kind === 'target') txOpen = null;
     tbody.append(el('tr', {}, el('td', { class: 'empty', colSpan: 7, textContent: 'No targets yet. Add one here, or use "Pick target field" in the popup.' })));
@@ -1866,6 +1867,150 @@ $('addTarget').addEventListener('click', async () => {
     if (inputs[0]) inputs[0].focus();
   }
 });
+
+// ---------------------------------------------------------------- PDF templates
+
+// A PDF template reads values out of a PDF's text: which PDFs it is for (startsWith / contains)
+// and its sources (label or words anywhere, value ends before). Same names as page sources.
+const PDF_KINDS = [['text', 'Text after a label'], ['after', 'Text after words anywhere in a line']];
+
+function pdfSourceRow(tplName, name, s) {
+  const save = (change, msg = 'Saved.') => commit((mm) => { change(mm.pdfTemplates[tplName].sources[name]); }, msg, 'pdfStatus');
+  const nameInput = el('input', { type: 'text', value: name, spellcheck: false });
+  nameInput.addEventListener('change', () => {
+    const newName = nameInput.value.trim();
+    const fail = (text) => { status('pdfStatus', text, false); nameInput.value = name; };
+    if (newName === name) return;
+    if (!newName) return fail('A value needs a name.');
+    if (/[{}]/.test(newName)) return fail('A name cannot contain { or }.');
+    if (Object.prototype.hasOwnProperty.call(currentMapping().pdfTemplates[tplName].sources, newName)) return fail(`This template already has "${newName}".`);
+    commit((mm) => {
+      const renamed = {};
+      for (const [k, v] of Object.entries(mm.pdfTemplates[tplName].sources)) renamed[k === name ? newName : k] = v;
+      mm.pdfTemplates[tplName].sources = renamed;
+    }, 'Renamed. (Targets still fill from the name they use.)', 'pdfStatus');
+  });
+
+  const kind = s.after !== undefined ? 'after' : 'text';
+  const kindSel = el('select', { title: 'What this value is found by' });
+  for (const [v, t] of PDF_KINDS) kindSel.append(el('option', { value: v, textContent: t }));
+  kindSel.value = kind;
+  kindSel.addEventListener('change', () => save((src) => {
+    const words = src.after !== undefined ? src.after : src.label || '';
+    delete src.after; delete src.label;
+    if (kindSel.value === 'after') src.after = words; else src.label = words;
+  }));
+  const words = el('input', { type: 'text', value: kind === 'after' ? s.after || '' : s.label || '',
+    placeholder: kind === 'after' ? 'Words before the value, e.g. call back at' : 'Label, or several: Phone | Callback' });
+  words.addEventListener('change', () => save((src) => { src[kind === 'after' ? 'after' : 'label'] = words.value.trim(); }));
+  const until = el('input', { type: 'text', value: s.until || '', placeholder: 'Value ends before: end of the line' });
+  until.title = 'Optional: words where the value stops. The value then runs on over several lines up to them. Several: separate with |.';
+  until.addEventListener('change', () => save((src) => { const v = until.value.trim(); if (v) src.until = v; else delete src.until; }));
+  const notes = el('input', { type: 'checkbox', checked: !!s.dropNotes });
+  notes.addEventListener('change', () => save((src) => { if (notes.checked) src.dropNotes = true; else delete src.dropNotes; }));
+  const nth = el('input', { type: 'number', min: 1, max: 9, value: s.occurrence || 1, title: 'Which time the words appear in the PDF (1 = the first)', style: 'width:52px' });
+  nth.addEventListener('change', () => save((src) => { const n = parseInt(nth.value, 10) || 1; if (n > 1) src.occurrence = n; else delete src.occurrence; }));
+  const allowEmpty = el('input', { type: 'checkbox', checked: !!s.allowEmpty, title: 'Also send empty text' });
+  allowEmpty.addEventListener('change', () => save((src) => { if (allowEmpty.checked) src.allowEmpty = true; else delete src.allowEmpty; }));
+  const remove = el('button', { class: 'danger', textContent: 'Remove' });
+  remove.addEventListener('click', () => {
+    if (confirm(`Remove "${name}" from the PDF template "${tplName}"?`)) commit((mm) => { delete mm.pdfTemplates[tplName].sources[name]; }, 'Removed.', 'pdfStatus');
+  });
+  return el('tr', {}, [
+    el('td', {}, nameInput),
+    el('td', { class: 'source-find' }, [kindSel, words, until,
+      el('label', { class: 'tick', title: 'Leave out text in brackets, e.g. "Follow-up (if needed)" gives "Follow-up"' }, [notes, ' leave out notes (brackets)'])]),
+    el('td', { class: 'narrow center' }, nth),
+    el('td', { class: 'narrow center' }, allowEmpty),
+    storedCell(name),
+    el('td', { class: 'actions' }, remove),
+  ]);
+}
+
+function pdfTemplateCard(tplName, t) {
+  const nameInput = el('input', { type: 'text', value: tplName, spellcheck: false });
+  nameInput.addEventListener('change', () => {
+    const newName = nameInput.value.trim();
+    const fail = (text) => { status('pdfStatus', text, false); nameInput.value = tplName; };
+    if (newName === tplName) return;
+    if (!newName) return fail('A template needs a name.');
+    if (Object.prototype.hasOwnProperty.call(currentMapping().pdfTemplates, newName)) return fail(`There is already a template named "${newName}".`);
+    commit((mm) => {
+      const renamed = {};
+      for (const [k, v] of Object.entries(mm.pdfTemplates)) renamed[k === tplName ? newName : k] = v;
+      mm.pdfTemplates = renamed;
+    }, 'Renamed.', 'pdfStatus');
+  });
+  const fitInput = (key, placeholder, title) => {
+    const input = el('input', { type: 'text', value: t[key] || '', placeholder, title, spellcheck: false });
+    input.addEventListener('change', () => commit((mm) => { mm.pdfTemplates[tplName][key] = input.value.trim(); }, 'Saved.', 'pdfStatus'));
+    return input;
+  };
+  const starts = fitInput('startsWith', 'e.g. Referral Form Oak Hill Clinic', 'The PDF\'s text begins with these words (as many as you like). Ignoring case, spaces and punctuation. Several: separate with |.');
+  const contains = fitInput('contains', 'optional, e.g. Referred by', 'These words are somewhere in the PDF. Several: separate with |, any one is enough. With "starts with" too, both must fit.');
+  const remove = el('button', { class: 'danger', textContent: 'Remove template' });
+  remove.addEventListener('click', () => {
+    if (confirm(`Remove the PDF template "${tplName}" and its ${Object.keys(t.sources || {}).length} value(s)?`)) commit((mm) => { delete mm.pdfTemplates[tplName]; }, 'Removed.', 'pdfStatus');
+  });
+  const addValue = el('button', { textContent: 'Add value' });
+  addValue.addEventListener('click', () => {
+    const m = currentMapping();
+    let n = 1;
+    while (Object.prototype.hasOwnProperty.call(m.pdfTemplates[tplName].sources, `value${n}`)) n++;
+    commit((mm) => { mm.pdfTemplates[tplName].sources[`value${n}`] = { label: '' }; }, 'Added: rename it and enter its label text.', 'pdfStatus');
+  });
+  const tbody = el('tbody');
+  const entries = Object.entries(t.sources || {});
+  if (!entries.length) tbody.append(el('tr', {}, el('td', { class: 'empty', colSpan: 6, textContent: 'No values yet. Add one here, or click a value in the PDF panel on the page.' })));
+  for (const [n, s] of entries) tbody.append(pdfSourceRow(tplName, n, s && typeof s === 'object' ? s : {}));
+  const none = !t.startsWith && !t.contains;
+  return el('div', { class: 'pdf-tpl' }, [
+    el('div', { class: 'pdf-head' }, [
+      el('label', {}, ['Template ', nameInput]),
+      el('label', {}, ['For PDFs that start with ', starts]),
+      el('label', {}, ['… or that contain ', contains]),
+      remove,
+    ]),
+    none ? el('div', { class: 'help warn-text', textContent: 'No words yet: this template is only used when you choose it in the PDF panel.' }) : '',
+    el('div', { class: 'table-wrap' }, el('table', { class: 'map-table' }, [
+      el('thead', {}, el('tr', {}, ['Name', 'Captures', 'Which time', 'Send empty', 'Stored value', ''].map((h) => el('th', { textContent: h })))),
+      tbody,
+    ])),
+    el('div', { class: 'row' }, addValue),
+  ]);
+}
+
+function renderPdfTemplates() {
+  const box = document.getElementById('pdfTemplates');
+  box.textContent = '';
+  const m = currentMapping();
+  if (!m) { box.append(el('p', { class: 'help', textContent: 'The mapping JSON below is not valid; fix it to edit PDF templates here.' })); return; }
+  const entries = Object.entries(m.pdfTemplates);
+  if (!entries.length) box.append(el('p', { class: 'help', textContent: 'No PDF templates yet. Add one here, or click a PDF while picking a source.' }));
+  for (const [name, t] of entries) box.append(pdfTemplateCard(name, t));
+}
+
+$('addPdfTemplate').addEventListener('click', async () => {
+  const m = currentMapping();
+  if (!m) { status('pdfStatus', 'Fix the mapping JSON below first.', false); return; }
+  let n = 1;
+  while (Object.prototype.hasOwnProperty.call(m.pdfTemplates, `PDF ${n}`)) n++;
+  const ok = await commit((mm) => { mm.pdfTemplates[`PDF ${n}`] = { startsWith: '', contains: '', sources: {} }; }, 'Added: name it and say which PDFs it is for.', 'pdfStatus');
+  if (ok) { const inputs = document.querySelectorAll('#pdfTemplates .pdf-tpl:last-child .pdf-head input'); if (inputs[0]) { inputs[0].focus(); inputs[0].select(); } }
+});
+
+// The two PDF settings live in this browser (chrome.storage.local), like auto-fill.
+(async () => {
+  const s = await chrome.storage.local.get(['pdfButton', 'pdfReadOnClick']);
+  $('pdfButton').checked = s.pdfButton !== false;
+  $('pdfReadOnClick').checked = !!s.pdfReadOnClick;
+  for (const key of ['pdfButton', 'pdfReadOnClick']) {
+    $(key).addEventListener('change', async () => {
+      await chrome.storage.local.set({ [key]: $(key).checked });
+      status('pdfStatus', 'Saved for this browser.', true);
+    });
+  }
+})();
 
 // ---------------------------------------------------------------- shortcuts
 

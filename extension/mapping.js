@@ -153,6 +153,20 @@
     'FORMATS: named lists of transform steps, defined once and used by any target.',
     '  "nameFormat": ["trim", "title"]   then in a target: "transform": [{ "format": "nameFormat" }]',
     '',
+    'PDF TEMPLATES: sources read from the text of a PDF instead of a web page, one set per kind of PDF.',
+    '  "pdfTemplates": { "Referral": { "startsWith": "Referral Form", "contains": "", "sources": {',
+    '      "patientName": { "label": "Patient Name" }, "phone": { "after": "call back at", "until": "Thanks" } } } }',
+    '  Which template reads a PDF: the first one whose words fit it.',
+    '    "startsWith": the PDF\'s text begins with these words (as many as you like, e.g. the title and the first line);',
+    '    "contains": these words are somewhere in it. Several with |, any one of them is enough.',
+    '    Both given = both must fit. Case, spaces and punctuation are ignored. Neither = only used when chosen by hand.',
+    '  Template sources work like page sources (label, after, until, occurrence, dropNotes, allowEmpty), on the PDF\'s',
+    '    lines. Their names are the same names targets fill from: {patientName} is filled whether the value came from',
+    '    a web page or a PDF. Columns (text far apart on one line) count as separate pieces of the line.',
+    '  How the text is read: in FieldBridge\'s own PDF viewer and pages with PDF.js text, straight from the page;',
+    '    in previews that keep the text out of the page (Outlook), with the "Read PDF text" button or its shortcut',
+    '    (it selects all and copies, the way Ctrl+A, Ctrl+C would). Nothing is sent anywhere but the local server.',
+    '',
     'URL patterns: "host" = any page on that host; "host/path" = path prefix; * matches anything;',
     'a pattern with :// is matched against the full address; "" = every page. Inside an iframe its own address counts.',
   ];
@@ -167,6 +181,11 @@
     if (!Array.isArray(m.clicks)) m.clicks = [];
     if (!isObject(m.formats)) m.formats = {};
     if (!isObject(m.rules)) m.rules = {};
+    if (!isObject(m.pdfTemplates)) m.pdfTemplates = {};
+    for (const [k, t] of Object.entries(m.pdfTemplates)) {
+      if (!isObject(t)) { delete m.pdfTemplates[k]; continue; }
+      if (!isObject(t.sources)) t.sources = {};
+    }
     if (Array.isArray(m.preselect)) {
       for (const p of m.preselect) if (isObject(p)) m.clicks.push({ ...p });
     }
@@ -187,8 +206,8 @@
       }
       delete m.fields;
     }
-    const { _guide, sources, targets, clicks, formats, rules, ...rest } = m;
-    return { _guide: GUIDE, sources, targets, clicks, formats, rules, ...rest };
+    const { _guide, sources, targets, clicks, formats, rules, pdfTemplates, ...rest } = m;
+    return { _guide: GUIDE, sources, targets, clicks, formats, rules, pdfTemplates, ...rest };
   }
 
   // ---------------------------------------------------------------- clicks
@@ -475,6 +494,192 @@
     }
   }
 
+  // ---------------------------------------------------------------- PDF templates
+
+  // Every source name: page sources and those of PDF templates (they share one set of names).
+  function allSourceNames(m) {
+    const names = new Set(Object.keys((m && m.sources) || {}));
+    for (const t of Object.values((m && m.pdfTemplates) || {})) {
+      for (const n of Object.keys((t && t.sources) || {})) names.add(n);
+    }
+    return [...names];
+  }
+
+  const choicesOf = (s) => String(s ?? '').split('|').map((x) => x.trim()).filter(Boolean);
+  const squash = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+  const escRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // Does this template fit a PDF with this text? startsWith: the text begins with those words;
+  // contains: they are somewhere in it (| = any one of them). Both given = both must fit.
+  // A template with neither is never picked on its own.
+  function pdfTemplateFits(tpl, text) {
+    if (!isObject(tpl)) return false;
+    const all = normLabel(text);
+    const starts = choicesOf(tpl.startsWith).map(normLabel).filter(Boolean);
+    const has = choicesOf(tpl.contains).map(normLabel).filter(Boolean);
+    if (!starts.length && !has.length) return false;
+    if (starts.length && !starts.some((w) => all.startsWith(w))) return false;
+    if (has.length && !has.some((w) => all.includes(w))) return false;
+    return true;
+  }
+
+  // The name of the first template that fits, or null.
+  function pdfTemplateFor(m, text) {
+    for (const [name, t] of Object.entries((m && m.pdfTemplates) || {})) if (pdfTemplateFits(t, text)) return name;
+    return null;
+  }
+
+  // A PDF's text as rows of pieces: one row per line, split where text sits far apart on the line
+  // (a tab, or three spaces or more), i.e. columns. Empty lines are left out.
+  function pdfRows(text) {
+    return String(text ?? '').split(/\r?\n/)
+      .map((line) => line.split(/\t+|[  ]{3,}/).map(squash).filter(Boolean))
+      .filter((cells) => cells.length);
+  }
+
+  // Where a label ends at the start of a text, or -1: the label (ignoring case, spaces and
+  // punctuation), then a separator ("-", ":", "?"…), the end, or the end of a piece (bounds).
+  // "Patient" does not match "Patient Name: …". Shared with the content script.
+  function labelEndIn(text, want, bounds = []) {
+    let got = '';
+    for (let i = 0; i < text.length; i++) {
+      const c = normLabel(text[i]);
+      if (!c) continue;
+      got += c;
+      if (!want.startsWith(got)) return -1;
+      if (got !== want) continue;
+      let end = i + 1;
+      // A number sign, star or dot between the label and its separator ("Phone Number #: 555-0100",
+      // "Ref No. #: R-12"), or a number sign right before the value ("Alt Phone #555-0101").
+      const sign = text.slice(end).match(/^(?:\s*[#№*.])+(?=\s*[-–—:?=>|])/);
+      if (sign) end += sign[0].length;
+      const hash = !sign && text.slice(end).match(/^\s*[#№]\s*(?=[\p{L}\p{N}])/u);
+      if (hash) return end + hash[0].length;
+      const rest = text.slice(end);
+      if (rest.trim() === '' || /^\s*[-–—:?=>|]/.test(rest)) return end;
+      const pieceEnd = bounds.find((b) => b >= end);
+      return pieceEnd !== undefined && text.slice(end, pieceEnd).trim() === '' ? end : -1;
+    }
+    return -1;
+  }
+
+  // Words as a pattern that ignores case, spaces and punctuation and doesn't start or end inside a word.
+  function phraseRegExp(phrase) {
+    const chars = [...normLabel(phrase)];
+    if (!chars.length) return null;
+    return new RegExp('(?<![\\p{L}\\p{N}])' + chars.map(escRe).join('[^\\p{L}\\p{N}]*') + '(?![\\p{L}\\p{N}])', 'giu');
+  }
+
+  const PDF_MARKER = /^\s*(?:\(?(?:\d{1,3}|[a-zA-Z]|[ivxlcdmIVXLCDM]{1,6})[.)]|[•·◦▪▫‣⁃●○■□*§–—-]|o(?=\s))\s+/;
+  const noBrackets = (s) => squash(String(s ?? '').replace(/\([^()]*\)/g, ' ').replace(/\[[^\[\]]*\]/g, ' '));
+  const cleanValue = (s, dropNotes) => (dropNotes ? noBrackets(s) : squash(s)).replace(/^[\s\-–—:?.=>]+/, '').trim();
+  const labelLike = (s) => /^[^:]{1,40}:(\s|$)/.test(squash(s));
+
+  // A template source read from a PDF's text: { value, row, cell, at } (where the value starts) or
+  // null when it is not in the text. Same rules as on a page: "label" begins a piece of a line
+  // (a list number before it is skipped), the value is the rest of that piece, or the next piece /
+  // line when the label stands alone; "after" finds words anywhere; "until" runs on over lines.
+  function readPdfSource(text, src) {
+    if (!isObject(src)) return null;
+    const rows = Array.isArray(text) ? text : pdfRows(text);
+    const dropNotes = !!src.dropNotes;
+    const nth = Math.max(1, parseInt(src.occurrence, 10) || 1);
+    const nextAlone = (r, c) => {
+      if (rows[r][c + 1] && !labelLike(rows[r][c + 1])) return { row: r, cell: c + 1, at: 0 };
+      if (rows[r + 1] && c + 1 >= rows[r].length && !labelLike(rows[r + 1][0])) return { row: r + 1, cell: 0, at: 0 };
+      return null;
+    };
+    let hit = null;
+    if (src.after !== undefined) {
+      for (const one of choicesOf(src.after)) {
+        const re = phraseRegExp(one);
+        if (!re) continue;
+        let count = 0;
+        outer: for (let r = 0; r < rows.length; r++) {
+          for (let c = 0; c < rows[r].length; c++) {
+            for (const m of rows[r][c].matchAll(re)) {
+              let at = m.index + m[0].length;
+              const skip = rows[r][c].slice(at).match(/^\s*[#№]\s*/);
+              if (skip) at += skip[0].length;
+              let place = { row: r, cell: c, at };
+              if (!cleanValue(rows[r][c].slice(at), dropNotes)) place = nextAlone(r, c) || place;
+              if (++count >= nth) { hit = place; break outer; }
+            }
+          }
+        }
+        if (hit) break;
+      }
+    } else {
+      for (const one of choicesOf(src.label)) {
+        const want = normLabel(one);
+        if (!want) continue;
+        let count = 0;
+        outer: for (let r = 0; r < rows.length; r++) {
+          for (let c = 0; c < rows[r].length; c++) {
+            const cell = rows[r][c];
+            const m = cell.match(PDF_MARKER);
+            const skip = m ? m[0].length : 0;
+            const end = labelEndIn(cell.slice(skip), want);
+            if (end < 0) continue;
+            let place = { row: r, cell: c, at: skip + end };
+            if (!cleanValue(cell.slice(skip + end), dropNotes)) place = nextAlone(r, c) || place;
+            if (++count >= nth) { hit = place; break outer; }
+          }
+        }
+        // Not at the start of a piece: "Label:" inside a line (two columns run together).
+        if (!hit) {
+          const re = phraseRegExp(one);
+          let n = 0;
+          outer2: for (let r = 0; re && r < rows.length; r++) {
+            for (let c = 0; c < rows[r].length; c++) {
+              for (const mm of rows[r][c].matchAll(re)) {
+                const rest = rows[r][c].slice(mm.index + mm[0].length);
+                const sep = rest.match(/^\s*[#№]?\s*[:：]/);
+                if (!sep || mm.index === 0) continue;
+                if (++n >= nth) { hit = { row: r, cell: c, at: mm.index + mm[0].length + sep[0].length }; break outer2; }
+              }
+            }
+          }
+        }
+        if (hit) break;
+      }
+    }
+    if (!hit) return null;
+    const cell = rows[hit.row][hit.cell];
+    let value = cleanValue(cell.slice(hit.at), dropNotes).replace(/^[#№]\s*/, '');
+    if (src.until) {
+      const rest = [cell.slice(hit.at), ...rows[hit.row].slice(hit.cell + 1)].join('  ')
+        + '\n' + rows.slice(hit.row + 1).map((cells) => cells.join('  ')).join('\n');
+      let cut = -1;
+      for (const one of choicesOf(src.until)) {
+        const re = phraseRegExp(one);
+        let at = -1;
+        if (re) { const mm = re.exec(rest); if (mm) at = mm.index; }
+        const exact = rest.toLowerCase().indexOf(one.toLowerCase());
+        if (exact >= 0 && (at < 0 || exact < at)) at = exact;
+        if (at >= 0 && (cut < 0 || at < cut)) cut = at;
+      }
+      if (cut >= 0) {
+        value = rest.slice(0, cut).split('\n').map((l) => (dropNotes ? noBrackets(l) : squash(l)))
+          .filter((l) => /[\p{L}\p{N}]/u.test(l)).join('\n').replace(/^[\s\-–—:?.,=>#№]+/, '').trim();
+      }
+    }
+    return { value, ...hit };
+  }
+
+  // Every source of a template read from the text: name -> value (null = empty and skipped,
+  // like on a page; sources not in the text are left out).
+  function readPdfTemplate(tpl, text) {
+    const rows = pdfRows(text);
+    const out = {};
+    for (const [name, src] of Object.entries((tpl && tpl.sources) || {})) {
+      const hit = readPdfSource(rows, src);
+      if (!hit) continue;
+      out[name] = hit.value === '' && !src.allowEmpty ? null : hit.value;
+    }
+    return out;
+  }
+
   // ---------------------------------------------------------------- shortcuts
 
   // What a shortcut can do: everything the popup's buttons and toggles do, and opening the settings.
@@ -485,6 +690,7 @@
     { id: 'pickSource', name: 'Pick source' },
     { id: 'pickTarget', name: 'Pick target' },
     { id: 'pickClick', name: 'Pick click' },
+    { id: 'readPdf', name: 'Read PDF text' },
     { id: 'openOptions', name: 'Open the settings in a new tab' },
   ];
 
@@ -927,5 +1133,6 @@
     parseSimpleValue, buildSimpleValue, valueToWays, waysToValue, cleanWhen, whenKey, describeWhen, fieldKey, clickKind, describeClick, GUIDE,
     condKind, cleanCond, whenConds, describeCond,
     whenTree, isGroup, whenLeaves, mapLeaves, whenHolds, explainWhen, MODE_WORDS, sourceOtherwise, sourceKind, sourcePlace, sameText, SHORTCUT_ACTIONS, keyCombo, comboAllowed,
+    allSourceNames, pdfTemplateFits, pdfTemplateFor, pdfRows, readPdfSource, readPdfTemplate, labelEndIn, phraseRegExp,
   };
 })(globalThis);
