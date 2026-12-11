@@ -2193,6 +2193,22 @@
   // read its entries, then open it and click the entry that fits the value. If the entry can't be
   // clicked, its exact text is put in the box instead.
   async function chooseInList(el, value, target) {
+    if (normLabel(currentValueOf(el)) === normLabel(value)) return true;   // already chosen
+    const known = knownListOptions(el);
+    if (known) {
+      const k = Lib.bestOption(known, value);
+      if (k >= 0 && normLabel(currentValueOf(el)) === normLabel(known[k])) return true;
+      if (k < 0) { fillProblem = `none of its ${known.length} menu entries fits the value`; return false; }   // box left as it is
+    }
+    // A box that suggests as you type (PrimeNG's p-autocomplete) shows only the entries that fit
+    // its text when the arrow is clicked: empty it first so the whole list shows.
+    const suggests = isSuggestBox(el);
+    if (suggests && el.value) {
+      nativeSetValue(HTMLInputElement.prototype, el, '');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      await pause(150);
+      closeList(el);
+    }
     const options = await listOptionsFor(el, target, true);
     if (!options) { fillProblem = 'its menu could not be read'; fillRetry = true; return false; }
     const k = Lib.bestOption(options, value);
@@ -2203,6 +2219,8 @@
     const want = options[k];
     if (normLabel(currentValueOf(el)) === normLabel(want)) return true;
     if (await clickListEntry(el, want)) return true;
+    // Typed text alone is not a choice in a suggest box: type the entry, then click its suggestion.
+    if (suggests) { nativeSetValue(HTMLInputElement.prototype, el, want); return typeAndChoose(el, want); }
     nativeSetValue(HTMLInputElement.prototype, el, want);
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -2353,13 +2371,15 @@
     return null;
   }
 
-  // The field's arrow button (Ext: .x-form-trigger next to the input).
-  // Looks in the field's surroundings, nearest first, up to the whole form row.
-  // The most specific kind wins: an Ext arrow, then any Ext trigger, then anything with "trigger" in
-  // its class. Never the field itself or a box around it: Ext 4 puts the text box in a cell called
-  // "x-form-trigger-input-cell", which comes before the arrow and must not be clicked instead.
+  // The field's arrow button (Ext: .x-form-trigger next to the input; PrimeNG: the
+  // p-autocomplete-dropdown button). Looks in the field's surroundings, nearest first, up to the
+  // whole form row. The most specific kind wins: an Ext arrow, then any Ext trigger, then a PrimeNG
+  // arrow, then anything with "trigger" in its class. Never the field itself or a box around it:
+  // Ext 4 puts the text box in a cell called "x-form-trigger-input-cell", which comes before the
+  // arrow and must not be clicked instead.
   function listTrigger(el) {
-    const TRIGGERS = ['.x-form-arrow-trigger', '.x-form-trigger', '[class*="trigger"]'];
+    const TRIGGERS = ['.x-form-arrow-trigger', '.x-form-trigger', 'button.p-autocomplete-dropdown, .p-select-dropdown, .p-dropdown-trigger',
+      '[class*="trigger"]'];
     const usable = (t) => t !== el && !t.contains(el) && isVisible(t);
     for (let box = el.parentElement, up = 0; box && up < 5; box = box.parentElement, up++) {
       for (const sel of TRIGGERS) {
