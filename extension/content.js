@@ -343,8 +343,38 @@
       }
     }
 
+    // The element on top of the picture, looked at closely: what it holds (no text, only lengths).
+    const describe = (el) => {
+      if (!el) return [];
+      const kids = [...el.children];
+      const attrs = (e) => [...e.attributes].map((x) => x.name).filter((n) => n !== 'class' && n !== 'id').slice(0, 8).join(',');
+      const out = [`${nameOf(el)}: ${kids.length} children, ${el.querySelectorAll('*').length} inside, text ${el.textContent.trim().length} chars, attributes [${attrs(el)}]`];
+      for (const k of kids.slice(0, 6)) {
+        const cs = getComputedStyle(k);
+        out.push(`  child ${nameOf(k)}: ${k.children.length} children, text ${k.textContent.trim().length} chars, ${cs.position}, ${Math.round(k.getBoundingClientRect().width)}x${Math.round(k.getBoundingClientRect().height)}, attributes [${attrs(k)}]`
+          + (k.getAttribute('aria-label') ? `, aria-label ${k.getAttribute('aria-label').length} chars` : ''));
+      }
+      return out;
+    };
+    const topEl = big ? (() => { try { return document.elementsFromPoint(big.r.left + big.r.width / 2, big.r.top + big.r.height / 2)[0]; } catch { return null; } })() : null;
+    const pageTextLike = [...document.querySelectorAll('[class*="pageText" i], [class*="textLayer" i], [class*="text-layer" i]')].slice(0, 3);
+    // Where the keyboard is: viewers often put the selected text into a hidden box to copy it.
+    const act = document.activeElement;
+    let focused = act && act !== document.body ? nameOf(act) : 'the page itself';
+    if (act && (act.localName === 'textarea' || act.localName === 'input')) {
+      const r2 = act.getBoundingClientRect();
+      focused += `: holds ${String(act.value).length} chars, ${act.selectionEnd - act.selectionStart} selected, ${Math.round(r2.width)}x${Math.round(r2.height)}, opacity ${getComputedStyle(act).opacity}`;
+    } else if (act && act.isContentEditable) focused += `: editable, ${act.textContent.length} chars`;
+    const hiddenBoxes = [...document.querySelectorAll('textarea, [contenteditable="true"]')]
+      .filter((t) => (t.value || t.textContent || '').length > 0)
+      .slice(0, 5).map((t) => `${pathOf(t)}: ${(t.value || t.textContent).length} chars`);
+
     const lines = tidyPdfText();
     return {
+      focused,
+      boxesHoldingText: hiddenBoxes,
+      topOfPicture: describe(topEl),
+      pageTextLayers: pageTextLike.flatMap(describe),
       frame: (IS_TOP ? 'top page' : 'frame') + ' ' + site(location.href) + (document.contentType && document.contentType !== 'text/html' ? ` (${document.contentType})` : ''),
       size: `${innerWidth}x${innerHeight}`,
       elements: all.length,
