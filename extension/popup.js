@@ -162,10 +162,22 @@ async function loadStatus() {
     renderList($('targets'), $('targetsCount'), mergeByName(replies.map((r) => r.result.targets)), renderTarget);
     await renderStored();
     await renderClicks(replies);
+    renderPdf(replies.map((r) => r.result.pdf).filter(Boolean));
     $('updated').textContent = `checked ${new Date().toLocaleTimeString()}`;
   } finally {
     loading = false;
   }
+}
+
+// PDFs on this tab: how many lines of text FieldBridge reads, or why it can't read them.
+function renderPdf(reports) {
+  const el = $('pdf');
+  const lines = reports.reduce((n, r) => n + (r.lines || 0), 0);
+  if (lines) { el.textContent = `PDF text: ${lines} line${lines === 1 ? '' : 's'} read on this page.`; el.className = 'ok'; }
+  else if (reports.some((r) => r.why === 'chrome')) { el.textContent = 'This PDF is shown by Chrome\'s own PDF viewer, which extensions can\'t read.'; el.className = 'bad'; }
+  else if (reports.some((r) => r.why === 'picture')) { el.textContent = 'This PDF is shown as pictures only: there is no text here to read.'; el.className = 'bad'; }
+  else { el.textContent = ''; el.className = ''; }
+  el.hidden = !el.textContent;
 }
 
 function renderSource(s) {

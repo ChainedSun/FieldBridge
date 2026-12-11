@@ -25,6 +25,7 @@
     .buttons button { padding: 6px 4px; font-size: 12px; }
     .buttons .wide { grid-column: span 3; font-size: 13px; }
     #result { font-size: 12px; min-height: 16px; }
+    #pdf.ok { color: var(--ok); } #pdf.bad { color: var(--bad); }
 
     h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 14px 0 6px; display: flex; gap: 6px; }
     h2 .count { text-transform: none; letter-spacing: 0; }
@@ -89,6 +90,7 @@
     <button id="fillNow" class="primary wide">Fill now</button>
   </div>
   <div id="result"></div>
+  <div id="pdf" hidden style="font-size:12px"></div>
   <label class="view">Conditions
     <select id="ruleView" title="How much of each rule to show (click a rule to open or close it yourself)">
       <option value="none">closed (click a rule to open it)</option>

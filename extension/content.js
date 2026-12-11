@@ -159,6 +159,118 @@
     return v;
   }
 
+  // ---------------------------------------------------------------- PDF text shown on a page
+
+  // A PDF shown in a web page (Outlook's attachment preview, PDF.js viewers) is drawn as a picture,
+  // with its text laid over it as invisible pieces, each placed at its spot on the page (that is
+  // what lets you select it). Those pieces carry no line breaks, so FieldBridge adds them: a piece
+  // that sits lower than the one before starts a new line, and a gap between two pieces on one
+  // line becomes a space. Nothing visible changes. Each such layer gets data-fb-pdf, and the
+  // pieces inside it count as parts of lines, not as lines of their own.
+  const PDF_LAYER = '.textLayer, .textlayer, [class*="textLayer"], [class*="text-layer"], [class*="TextLayer"]';
+  const PDF_MARK = '[data-fb-pdf]';
+  const pdfLines = new WeakMap();   // layer -> { runs, lines } when it was last tidied
+  const notLayer = new WeakMap();   // element -> its child count when it was found not to be PDF text
+
+  // Text pieces placed one by one: an element whose children are mostly absolutely placed text.
+  function looksLikeTextLayer(el) {
+    const kids = [...el.children].filter((k) => !k.hasAttribute('data-fb') && k.localName !== 'br');
+    if (kids.length < 4) return false;
+    let placed = 0;
+    for (const k of kids.slice(0, 30)) {
+      if (!k.textContent.trim() || k.querySelector('input, textarea, select, img, button')) continue;
+      const cs = getComputedStyle(k);
+      if (cs.position === 'absolute') placed++;
+    }
+    return placed >= Math.min(kids.length, 30) * 0.7;
+  }
+
+  function findTextLayers() {
+    if (!document.body) return [];
+    const out = new Set(document.querySelectorAll(PDF_LAYER + ', ' + PDF_MARK));
+    // Other viewers: look at the parents of absolutely placed text (a few hundred at most).
+    let checked = 0;
+    const parents = new Set();
+    for (const el of document.querySelectorAll('span[style*="left"], div[style*="left"]')) {
+      if (++checked > 3000) break;
+      if (el.parentElement && !el.children.length) parents.add(el.parentElement);
+    }
+    for (const p of parents) {
+      if (out.has(p) || p.closest(PDF_MARK) || notLayer.get(p) === p.childElementCount) continue;
+      if (looksLikeTextLayer(p)) out.add(p); else notLayer.set(p, p.childElementCount);   // asked again only when it changes
+    }
+    return [...out].filter((l) => !l.parentElement || !l.parentElement.closest(PDF_MARK) || l.hasAttribute('data-fb-pdf'));
+  }
+
+  // The text pieces of a layer in order: its innermost elements that hold text.
+  function layerRuns(layer) {
+    const runs = [];
+    const walk = (el) => {
+      for (const k of el.children) {
+        if (k.hasAttribute('data-fb') || k.localName === 'br' || SKIP_TAGS.has(k.localName)) continue;
+        if ([...k.children].some((c) => c.textContent.trim() && c.localName !== 'br')) walk(k);
+        else if (k.textContent.trim()) runs.push(k);
+      }
+    };
+    walk(layer);
+    return runs;
+  }
+
+  // Add the line breaks and spaces to every PDF text layer that changed since last time.
+  // Returns how many lines of PDF text the page has (0 = none).
+  function tidyPdfText() {
+    let total = 0;
+    for (const layer of findTextLayers()) {
+      const runs = layerRuns(layer);
+      const known = pdfLines.get(layer);
+      if (known && known.runs === runs.length && known.first === runs[0]) { total += known.lines; continue; }
+      layer.setAttribute('data-fb-pdf', '');
+      layer.querySelectorAll('[data-fb]').forEach((n) => n.remove());
+      let lines = runs.length ? 1 : 0;
+      let prev = null;
+      for (const run of runs) {
+        const r = run.getBoundingClientRect();
+        if (prev && r.height && prev.r.height) {
+          const h = Math.min(r.height, prev.r.height);
+          const sameLine = Math.abs((r.top + r.bottom) / 2 - (prev.r.top + prev.r.bottom) / 2) < h * 0.5;
+          if (!sameLine) {
+            if (prev.run.nextSibling?.nodeName !== 'BR') {
+              const br = document.createElement('br');
+              br.setAttribute('data-fb', '');
+              prev.run.after(br);
+            }
+            lines++;
+          } else if (r.left - prev.r.right > h * 0.15 && !/\s$/.test(prev.run.textContent) && !/^\s/.test(run.textContent)) {
+            const gap = document.createElement('span');
+            gap.setAttribute('data-fb', '');
+            gap.style.cssText = 'position:absolute;width:0;height:0;overflow:hidden;';
+            gap.textContent = ' ';
+            prev.run.after(gap);
+          }
+        }
+        prev = { run, r };
+      }
+      pdfLines.set(layer, { runs: runs.length, first: runs[0], lines });
+      total += lines;
+    }
+    return total;
+  }
+
+  // What the popup says about PDFs here: lines read, or why none could be.
+  function pdfReport() {
+    const lines = tidyPdfText();
+    const embedded = document.querySelector('embed[type="application/pdf"], object[type="application/pdf"], embed[src*=".pdf" i], iframe[src*=".pdf" i]');
+    if (lines) return { lines };
+    if (document.contentType === 'application/pdf' || embedded) return { lines: 0, why: 'chrome' };
+    const canvases = [...document.querySelectorAll('canvas')].filter((c) => c.width > 300 && c.height > 300 && isVisible(c));
+    if (canvases.length && /pdf/i.test(document.title + ' ' + location.href + ' ' + (document.body?.className || ''))) return { lines: 0, why: 'picture' };
+    return null;
+  }
+
+  // The element that counts as a "line" for a piece of text: a whole PDF text layer, else the
+  // nearest list line, paragraph, cell or block.
+  const lineOf = (el) => (el && (el.closest(PDF_MARK) || el.closest(LINE))) || null;
+
   // ---------------------------------------------------------------- where a value ends ("until")
 
   // Where the value just read starts on the page ({ node, offset }); set while reading a line.
@@ -179,7 +291,7 @@
     const addText = (n, from) => {
       const parent = n.parentElement;
       if (!parent) return;
-      const block = parent.closest(BLOCK_SELECTOR);
+      const block = parent.closest(PDF_MARK) || parent.closest(BLOCK_SELECTOR);
       if (lastBlock && block !== lastBlock && !out.endsWith('\n')) out += '\n';
       lastBlock = block;
       if (dropNotes && parent.closest('i, em')) return;
@@ -386,7 +498,7 @@
     let count = 0;
     let spare = null;   // an empty form field with this label: used only when nothing else has it
     for (const el of textLabelElements(want)) {
-      if (!isVisible(el)) continue;
+      if (!isVisible(el) || el.closest(PDF_MARK)) continue;   // in PDF text, the line decides (below)
       const v = valueAfterLabel(el);
       if (!v) continue;
       if (isWaitingField(v)) { spare = spare || v; continue; }
@@ -449,7 +561,7 @@
         const tag = ch.localName;
         if (SKIP_TAGS.has(tag) || ch.matches(NESTED_LIST)) continue;
         if (tag === 'br') { out.push({ brk: true }); continue; }
-        const block = BLOCK_TAGS.has(tag);
+        const block = BLOCK_TAGS.has(tag) && !ch.closest(PDF_MARK);   // PDF pieces are parts of lines
         if (block) out.push({ brk: true });
         walk(ch, note || tag === 'i' || tag === 'em', pre || keepsNewlines(ch));
         if (block) out.push({ brk: true });
@@ -587,7 +699,7 @@
         if (!/[\p{L}\p{N}]/u.test(node.nodeValue)) continue;
         const parent = node.parentElement;
         if (!parent || SKIP_TAGS.has(parent.localName)) continue;
-        const line = parent.closest(LINE) || parent;
+        const line = lineOf(parent) || parent;
         if (!lines.has(line)) lines.set(line, isVisible(line) ? lineSegments(line) : []);
         const segs = lines.get(line);
         const k = segs.findIndex((seg) => seg.some((p) => p.node === node));
@@ -658,7 +770,7 @@
       if (!begins) continue;
       const parent = node.parentElement;
       if (!parent || SKIP_TAGS.has(parent.localName)) continue;
-      const line = parent.closest(LINE);
+      const line = lineOf(parent);
       if (!line || seen.has(line)) continue;
       seen.add(line);
       if (isVisible(line) && lineValue(line, want, false) !== null) out.push(line);
@@ -689,7 +801,7 @@
     const r = document.caretRangeFromPoint(pt.x, pt.y);
     const node = r && r.startContainer;
     if (!node || node.nodeType !== Node.TEXT_NODE || !node.parentElement) return null;
-    const line = node.parentElement.closest(LINE);
+    const line = lineOf(node.parentElement);
     if (!line) return null;
     const segs = lineSegments(line);
     const k = segs.findIndex((seg) => seg.some((p) => p.node === node && r.startOffset >= p.at && r.startOffset <= p.at + p.text.length));
@@ -712,7 +824,7 @@
     const r = document.caretRangeFromPoint(pt.x, pt.y);
     const node = r && r.startContainer;
     if (!node || node.nodeType !== Node.TEXT_NODE || !node.parentElement) return null;
-    const line = node.parentElement.closest(LINE) || node.parentElement;
+    const line = lineOf(node.parentElement) || node.parentElement;
     const inPiece = (p) => p.node === node && r.startOffset >= p.at && r.startOffset <= p.at + p.text.length;
     const seg = lineSegments(line).find((sg) => sg.some(inPiece));
     if (!seg) return null;
@@ -767,7 +879,7 @@
   function labelInLine(el) {
     let target = el;
     for (let up = 0; up < 2; up++) {
-      const line = target.parentElement && target.parentElement.closest(LINE);
+      const line = target.parentElement && lineOf(target.parentElement);
       if (!line || line === document.body) return null;
       const range = document.createRange();
       range.setStart(line, 0);
@@ -1182,6 +1294,7 @@
   // Every source on this page as it reads right now: name -> text (null = empty and skipped).
   // Sources not on screen are left out.
   function readSourcesNow() {
+    tidyPdfText();
     const now = {};
     for (const { name, src } of pageSources()) {
       const v = readSourceNow(src);
@@ -1912,6 +2025,7 @@
     const srcCtx = { ...sourceRuleContext(now), noOpen: true };
     return {
       url: location.href,
+      pdf: pdfReport(),
       autoFill: !!settings.autoFill,
       captureEnabled: !!settings.captureEnabled,
       dataError: d.error || null,
@@ -2495,6 +2609,7 @@
 
   function startPicker(mode) {
     stopPicker();
+    tidyPdfText();
     ensureUi();
     picker.active = true;
     picker.mode = mode === 'target' || mode === 'click' ? mode : 'source';
