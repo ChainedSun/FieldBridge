@@ -271,6 +271,44 @@
   // nearest list line, paragraph, cell or block.
   const lineOf = (el) => (el && (el.closest(PDF_MARK) || el.closest(LINE))) || null;
 
+  // The PDF text piece under a point, found by where the pieces sit. Viewers often keep the mouse
+  // off their text (a layer on top, or pieces that ignore the mouse), so asking the browser what
+  // is under the mouse gives the whole page instead.
+  function pdfRunAt(x, y) {
+    for (const layer of document.querySelectorAll(PDF_MARK)) {
+      const box = layer.getBoundingClientRect();
+      if (x < box.left || x > box.right || y < box.top || y > box.bottom) continue;
+      let near = null;
+      for (const run of layerRuns(layer)) {
+        const r = run.getBoundingClientRect();
+        if (y < r.top - 1 || y > r.bottom + 1) continue;
+        if (x >= r.left - 1 && x <= r.right + 1) return run;
+        const d = x < r.left ? r.left - x : x - r.right;   // on that line, the closest piece
+        if (d < r.height && (!near || d < near.d)) near = { run, d };
+      }
+      if (near) return near.run;
+    }
+    return null;
+  }
+
+  // The text spot under a point ({ node, offset }), like the browser's caret position; inside PDF
+  // text it is worked out from the piece's position.
+  function caretAt(pt) {
+    if (!pt) return null;
+    const run = document.querySelector(PDF_MARK) && pdfRunAt(pt.x, pt.y);
+    let r = null;
+    try { r = typeof document.caretRangeFromPoint === 'function' ? document.caretRangeFromPoint(pt.x, pt.y) : null; } catch { r = null; }
+    if (run && !(r && run.contains(r.startContainer) && r.startContainer.nodeType === Node.TEXT_NODE)) {
+      const walker = document.createTreeWalker(run, NodeFilter.SHOW_TEXT);
+      const node = walker.nextNode();
+      if (!node) return null;
+      const b = run.getBoundingClientRect();
+      const share = b.width ? Math.min(1, Math.max(0, (pt.x - b.left) / b.width)) : 0;
+      return { node, offset: Math.min(node.nodeValue.length, Math.round(share * node.nodeValue.length)) };
+    }
+    return r ? { node: r.startContainer, offset: r.startOffset } : null;
+  }
+
   // ---------------------------------------------------------------- where a value ends ("until")
 
   // Where the value just read starts on the page ({ node, offset }); set while reading a line.
@@ -797,8 +835,8 @@
   // one element holding many lines): "Phone" for a click on 555-0100 in "Phone: 555-0100", or
   // "Pharmacy" for a click on the line under "Pharmacy:". null = no guess.
   function labelAtPoint(pt) {
-    if (!pt || typeof document.caretRangeFromPoint !== 'function') return null;
-    const r = document.caretRangeFromPoint(pt.x, pt.y);
+    const c = caretAt(pt);
+    const r = c && { startContainer: c.node, startOffset: c.offset };
     const node = r && r.startContainer;
     if (!node || node.nodeType !== Node.TEXT_NODE || !node.parentElement) return null;
     const line = lineOf(node.parentElement);
@@ -820,8 +858,8 @@
   // For a click in the middle of a sentence ("Please call back at 555-0100"): the last few words
   // before the clicked word ("call back at"), to use as the words a source captures the text after.
   function phraseBeforePoint(pt) {
-    if (!pt || typeof document.caretRangeFromPoint !== 'function') return null;
-    const r = document.caretRangeFromPoint(pt.x, pt.y);
+    const c = caretAt(pt);
+    const r = c && { startContainer: c.node, startOffset: c.offset };
     const node = r && r.startContainer;
     if (!node || node.nodeType !== Node.TEXT_NODE || !node.parentElement) return null;
     const line = lineOf(node.parentElement) || node.parentElement;
@@ -2477,6 +2515,8 @@
   // Ask the browser what is under the point (like DevTools does) instead of trusting the event
   // target, so transparent overlays on top of the content are looked through.
   function elementAt(x, y, fallback) {
+    const run = document.querySelector(PDF_MARK) && pdfRunAt(x, y);
+    if (run) return run;
     let stack = [];
     try { stack = document.elementsFromPoint(x, y); } catch { /* old browser */ }
     stack = stack.filter((el) => el !== ui.host && el !== document.documentElement && el !== document.body);
@@ -2810,9 +2850,9 @@
     }
     const point = picker.clickPoint;
     picker.clickPoint = null;   // only the first selection (not "Parent") uses the clicked spot
-    if (point && typeof document.caretRangeFromPoint === 'function') {
-      const r = document.caretRangeFromPoint(point.x, point.y);
-      picker.clickNode = r ? r.startContainer : null;
+    if (point) {
+      const c = caretAt(point);
+      picker.clickNode = c ? c.node : null;
     }
     let guess = picker.mode === 'source' ? labelAtPoint(point) : labelOfField(el);
     let anywhere = false;
@@ -2948,8 +2988,6 @@
 
     picker.shown = found || picker.selected;
     const sameLine = found && (lineLabels.has(found) || how === 'phrase') && found.contains(picker.selected);
-    placeBox(picker.shown, found && found !== picker.selected && !sameLine ? 'other' : null);
-    $('.box').classList.add('picked');
     const shownEl = found || picker.selected;
     const until = isSource ? $('.until').value.trim() : '';
     let shown = '';
@@ -2961,6 +2999,20 @@
       else shown = isSource && until ? sourceText(shownEl, { until }) : readElement(shownEl);
     }
     $('.preview').textContent = shownEl ? (shown || '(empty)') : '';
+    // In PDF text the "line" is the whole page: frame the piece where the value starts instead.
+    const start = how === 'phrase' ? afterStart : valueStart;
+    if (picker.shown && picker.shown.matches(PDF_MARK) && start && start.node) {
+      const runs = layerRuns(picker.shown);
+      const pos = (run) => start.node.compareDocumentPosition(run);
+      // the first piece from the value's start on that holds a letter or digit of it
+      const piece = runs.find((run) => {
+        if (run.contains(start.node)) return /[\p{L}\p{N}]/u.test(String(start.node.nodeValue || '').slice(start.offset || 0));
+        return (pos(run) & Node.DOCUMENT_POSITION_FOLLOWING) && /[\p{L}\p{N}]/u.test(run.textContent);
+      });
+      if (piece) picker.shown = piece;
+    }
+    placeBox(picker.shown, found && found !== picker.selected && !sameLine ? 'other' : null);
+    $('.box').classList.add('picked');
     if (until && found && isSource && !shownEndsAt(found, how, label, until)) {
       lookup.textContent += ` "${until}" does not come after the value: it stops at the end of its line.`;
     }
