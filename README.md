@@ -6,9 +6,12 @@ each one; the PCs never talk to each other.
 
 ```
 Browser A (e.g. Chrome)                 server\FieldBridgeServer.ps1             Browser B (e.g. Opera)
-  source elements change  ──POST /data──▶  data\data.json     ──GET /data──▶  fills target fields
+  source elements change  ──POST /data──▶  data\data.bin      ──GET /data──▶  fills target fields
   picker saves a field    ──POST /mapping▶ data\mapping.json  ◀─GET /mapping─ picker saves a field
+                                           data\recovery\*.bin ◀─PUT /recovery─ the form, for crash recovery
 ```
+
+**Patient data stays on this PC and is encrypted.** The captured values (`data.bin`) and the crash-recovery records (`recovery\*.bin`) are encrypted with Windows' own encryption for the signed-in user (DPAPI): only your Windows account on this PC can read them; copied to another PC or opened by another account they are unreadable, and there is no password or key to keep. `mapping.json` holds only the rules (no patient data), so it stays readable. The server listens on `localhost` only and answers only the FieldBridge extension: web pages, even ones open in the same browser, are refused.
 
 ## Setup (per PC)
 
@@ -212,6 +215,19 @@ In the panel, green means the label (or selector) finds the element you clicked.
 
 Use one kind or the other for an action, not the same keys for both. The popup's buttons show their page shortcut when you hover over them.
 
+### Crash recovery
+
+On the target app's pages FieldBridge keeps a **record** of what is in the form, so that after a crash it can be put back:
+
+- **What is kept:** every field with something in it, by its label (a second field with the same label as "(2)"), the chosen entry of each menu, each radio group's choice, each checkbox (ticked or not), and the buttons clicked, in order, with the time. Fields FieldBridge filled count too. Passwords are never kept.
+- **When:** a moment (1.5 s) after each change. Each case is its own record: when the names below change (another MRN), a new record starts. A record keeps the time it was started.
+- **Named by** the date and time plus the values you list in Options → **Crash recovery → Name records by** (Agent and MRN to start with; **Add a field** for more). Each is a captured value with that name, or else a field on the page with that label.
+- **Restore:** open the case again, open the popup and click **Restore here** on its record. The fields are filled back in the same way targets are (menus pick their entry); the popup then says how many were restored and which weren't found. **Buttons are not clicked again**: they are listed, in order, for you to redo by hand (clicking Save by itself could do harm). After a restore the page carries on in that same record.
+- **How long:** a record is deleted by itself when it hasn't changed for **72 hours** (Options → **Delete a record after**), or now with **Forget** / **Forget all records** in the popup. Records survive a crash, a restart of the server and of Windows; the captured values (`data.bin`) do not.
+- **Where:** pages that have targets. To record other pages, list them under **Record on pages** (same patterns as a target's Page). Turn it off with **Record the form on the target app's pages**.
+
+The popup's **Crash recovery** list shows every record (date, names, how many fields and clicks, when it will be deleted) and whether the current page is being recorded; **Fields and clicks** shows what a record holds.
+
 ### The popup
 
 The popup shows the current page and updates by itself every few seconds while it is open (⟳ checks at once). The buttons and settings stay at the top; only the lists below them scroll, and the popup never gets wider than its set width (long text wraps).
@@ -306,7 +322,7 @@ How the list is read: a normal `<select>` directly. An Ext JS dropdown is opened
 In Options, open the field's **Transform**, add **If… then… else**, and set up the test and both branches. Under **The field's dropdown list**, type a few options to try it with the Test box.
 
 A mapping in the first version's `fields` format is converted automatically when it's loaded.
-`server\data\data.json` holds the latest raw value of each source. It is cleared when the server starts or stops:
+`server\data\data.bin` holds the latest raw value of each source, encrypted (see the top). It is cleared when the server starts or stops. Decrypted, it reads:
 
 ```json
 {
@@ -322,11 +338,17 @@ A mapping in the first version's `fields` format is converted automatically when
 | Method | Path | |
 |---|---|---|
 | GET | `/health` | `{"ok":true}` |
-| GET | `/data` | data.json |
-| POST | `/data` | `{"fields":{"name":"value"},"source":"url"}`. Merges into data.json; each field is overwritten. `"name": null` removes that one value. |
-| DELETE | `/data` | Clears data.json. |
+| GET | `/data` | The captured values. |
+| POST | `/data` | `{"fields":{"name":"value"},"source":"url"}`. Merges them in; each field is overwritten. `"name": null` removes that one value. |
+| DELETE | `/data` | Clears the captured values. |
 | GET | `/mapping` | mapping.json |
 | POST | `/mapping` | Replaces mapping.json (must be valid JSON). |
+| GET | `/recovery` | The crash-recovery records, newest first (names, times and counts; no field values). Expired ones are deleted first. |
+| GET | `/recovery/<id>` | One record, in full. |
+| PUT | `/recovery/<id>` | Saves a record: `{"keepHours":72,"url":"…","title":"…","names":{…},"fields":[{"label","occurrence","kind","value"}],"clicks":[{"text","at"}]}`. |
+| DELETE | `/recovery/<id>` | Deletes one record. `DELETE /recovery` deletes them all. |
+
+Every request must carry the header `X-FieldBridge: 1`; anything else gets 403. Only the extension sends it, and a web page can't send it to the server without the server's permission, which it never gives. So no website can read the data, even with the server running.
 
 Start the server with `-LogReads` to also log every GET (auto-fill polls often, so these are hidden by default).
 

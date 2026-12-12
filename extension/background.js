@@ -51,9 +51,10 @@ async function getSettings() {
 async function api(method, path, body) {
   const { serverUrl } = await getSettings();
   const base = String(serverUrl || DEFAULTS.serverUrl).replace(/\/+$/, '');
-  const init = { method, cache: 'no-store', signal: AbortSignal.timeout(5000) };
+  // The server answers only requests with this header (web pages can't send it to localhost).
+  const init = { method, cache: 'no-store', signal: AbortSignal.timeout(5000), headers: { 'X-FieldBridge': '1' } };
   if (body !== undefined) {
-    init.headers = { 'Content-Type': 'application/json' };
+    init.headers['Content-Type'] = 'application/json';
     init.body = typeof body === 'string' ? body : JSON.stringify(body);
   }
 
@@ -268,6 +269,9 @@ chrome.commands.onCommand.addListener((command, tab) => {
 
 // ------------------------------------------------------------------ messages
 
+// A recorded field's name as shown in the popup: "Location", "Phone (2nd)".
+const recordFieldKey = (f) => f.label + (f.occurrence > 1 ? ` (${f.occurrence}${['', 'st', 'nd', 'rd'][f.occurrence] || 'th'})` : '');
+
 const handlers = {
   health: () => api('GET', '/health'),
   getSettings: () => getSettings(),
@@ -281,6 +285,24 @@ const handlers = {
   getData: () => api('GET', '/data'),
   pushData: (msg) => api('POST', '/data', { fields: msg.fields, source: msg.source || '' }),
   clearData: () => api('DELETE', '/data'),
+  // Crash recovery: what was entered in the form, kept (encrypted) on the server for a while.
+  listRecords: () => api('GET', '/recovery'),
+  getRecord: (msg) => api('GET', '/recovery/' + encodeURIComponent(msg.id)),
+  saveRecord: (msg) => api('PUT', '/recovery/' + encodeURIComponent(msg.id), msg.record),
+  deleteRecord: (msg) => api('DELETE', '/recovery/' + encodeURIComponent(msg.id)),
+  deleteAllRecords: () => api('DELETE', '/recovery'),
+  // The popup restores a record into every frame of the active tab.
+  restoreRecord: async (msg) => {
+    const rec = await api('GET', '/recovery/' + encodeURIComponent(msg.id));
+    let frames = [{ frameId: 0 }];
+    try { frames = (await chrome.webNavigation.getAllFrames({ tabId: msg.tabId })) || frames; } catch { /* top frame only */ }
+    const replies = await Promise.all(frames.map((f) =>
+      chrome.tabs.sendMessage(msg.tabId, { type: 'restoreRecord', record: rec }, { frameId: f.frameId }).catch(() => null)));
+    const done = new Set();
+    for (const r of replies) for (const k of (r && r.ok && r.result && r.result.restored) || []) done.add(k);
+    const fields = rec.fields || [];
+    return { restored: done.size, total: fields.length, missing: fields.map(recordFieldKey).filter((k) => !done.has(k)), clicks: rec.clicks || [] };
+  },
   // A page shortcut was pressed in a frame of this tab.
   shortcut: (msg, sender) => runAction(msg.action, sender && sender.tab),
   // Options page: open Chrome's own shortcut page (pages can't link to chrome:// themselves).

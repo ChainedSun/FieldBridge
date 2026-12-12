@@ -67,6 +67,10 @@
     .stored-row button, .stored-edit button { padding: 1px 7px; font-size: 12px; }
     .stored-edit { display: flex; gap: 4px; margin-top: 4px; }
     .stored-edit input { flex: 1; padding: 3px 6px; font-size: 12px; }
+    .rec-buttons { display: flex; gap: 6px; margin-top: 4px; }
+    .rec-buttons button, .rec-all button { padding: 2px 8px; font-size: 12px; }
+    .rec-all { margin-top: 6px; text-align: right; }
+    ol.rec-clicks { margin: 2px 0 0; padding-left: 20px; }
     .foot { flex: none; padding: 6px 12px 8px; border-top: 1px solid var(--line); font-size: 12px; display: flex; justify-content: space-between; color: var(--muted); }
   </style>
 </head>
@@ -110,6 +114,10 @@
   <ul class="items" id="stored"></ul>
   <h2>Clicks <span class="count" id="clicksCount"></span></h2>
   <ul class="items" id="clicks"></ul>
+  <h2 title="What was entered in the form, kept encrypted on this PC so it can be put back after a crash">Crash recovery <span class="count" id="recordsCount"></span></h2>
+  <div class="line" id="recording"></div>
+  <ul class="items" id="records"></ul>
+  <div class="rec-all"><button id="forgetAll" title="Delete every recovery record on this PC now">Forget all records</button></div>
   </div>
 
   <div class="foot"><a href="#" id="options">Options, rules &amp; stored data</a> · <a href="#" id="pdfViewer" title="Open the PDF in this tab (or a PDF file) in the FieldBridge PDF viewer, where its text can be read and picked">PDF viewer</a> · <a href="#" id="pdfCheck" title="Select some text in the PDF first, then click: a report of how the page is built (no page text in it)">PDF check</a><span id="updated"></span></div>

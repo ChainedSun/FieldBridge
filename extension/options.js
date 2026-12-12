@@ -34,6 +34,42 @@ $('saveSettings').addEventListener('click', async () => {
   loadData();
 });
 
+// ---------------------------------------------------------------- crash recovery
+
+const RECORD_DEFAULTS = { recordForms: true, recordHours: 72, recordNames: ['Agent', 'MRN'], recordPages: '' };
+
+function recordNameRow(value = '') {
+  const row = document.createElement('div');
+  row.className = 'rn';
+  const input = Object.assign(document.createElement('input'), { type: 'text', value, placeholder: 'e.g. MRN' });
+  const del = Object.assign(document.createElement('button'), { type: 'button', textContent: '✕', title: 'Remove this field' });
+  del.addEventListener('click', () => row.remove());
+  row.append(input, del);
+  $('recordNames').appendChild(row);
+  return input;
+}
+
+async function loadRecording() {
+  const s = { ...RECORD_DEFAULTS, ...(await chrome.storage.local.get(Object.keys(RECORD_DEFAULTS))) };
+  $('recordForms').checked = s.recordForms !== false;
+  $('recordHours').value = s.recordHours;
+  $('recordPages').value = s.recordPages || '';
+  $('recordNames').textContent = '';
+  for (const n of Array.isArray(s.recordNames) ? s.recordNames : []) recordNameRow(n);
+}
+
+$('addRecordName').addEventListener('click', () => recordNameRow().focus());
+
+$('saveRecording').addEventListener('click', async () => {
+  const hours = Math.min(720, Math.max(1, parseInt($('recordHours').value, 10) || 72));
+  const names = [...$('recordNames').querySelectorAll('input')].map((i) => i.value.trim()).filter(Boolean);
+  await chrome.storage.local.set({ recordForms: $('recordForms').checked, recordHours: hours, recordNames: names, recordPages: $('recordPages').value.trim() });
+  await loadRecording();
+  status('recordingStatus', 'Saved.', true);
+});
+
+loadRecording();
+
 $('testServer').addEventListener('click', async () => {
   status('settingsStatus', 'Testing…');
   const r = await bg({ type: 'health' });

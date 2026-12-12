@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "FieldBridge",
-  "version": "1.10.1",
+  "version": "1.11.0",
   "description": "Captures text from chosen page elements into a local FieldBridge server and fills chosen fields with it in another browser.",
   "permissions": [
     "storage",

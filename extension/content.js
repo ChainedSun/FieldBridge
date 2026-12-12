@@ -14,7 +14,10 @@
   // shortcuts: action id -> key combo, e.g. { "fillNow": "Ctrl+Shift+F" } (set in Options -> Shortcuts).
   // pdfButton: show "Read PDF text" over PDF previews that keep their text out of the page (Outlook);
   // pdfReadOnClick: read such a preview the first time it is clicked.
-  const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {}, pdfButton: true, pdfReadOnClick: false };
+  // recordForms: keep a crash-recovery record of the form on target pages (or on recordPages);
+  // recordHours: how long the server keeps it; recordNames: what names a record (besides the time).
+  const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {}, pdfButton: true, pdfReadOnClick: false,
+    recordForms: true, recordHours: 72, recordNames: ['Agent', 'MRN'], recordPages: '' };
 
   let settings = { ...DEFAULTS };
   let mapping = Lib.normalizeMapping({});
@@ -2805,6 +2808,7 @@
     const srcCtx = { ...sourceRuleContext(now), noOpen: true };
     return {
       url: pageHref(),
+      recording: recordingHere() ? { fields: recorder.lastFields, savedAt: recorder.savedAt, error: recorder.error } : null,
       pdf: pdfReport(),
       autoFill: !!settings.autoFill,
       captureEnabled: !!settings.captureEnabled,
@@ -4160,6 +4164,9 @@
       case 'fillNow':
         runFill({ force: true, fetch: true }).then((result) => sendResponse({ ok: true, result }));
         return true;
+      case 'restoreRecord':
+        restoreRecord(msg.record).then((result) => sendResponse({ ok: true, result }), (e) => sendResponse({ ok: false, error: String((e && e.message) || e) }));
+        return true;
       case 'status':
         refreshMapping(true)
           .then((r) => pageStatus().then((result) => sendResponse({ ok: true, result, mappingError: r.ok ? null : r.error })));
@@ -4202,6 +4209,215 @@
     if (action === 'readPdf' && pdfInFrame()) { readPdfHere({}); return; }
     send({ type: 'shortcut', action });
   }, true);
+
+  // ---------------------------------------------------------------- crash recovery (form records)
+
+  // On the target app's pages (or the pages in Options -> "Record on pages"), what is in the form
+  // is kept on the server as a record: every field by its label, the radio and checkbox choices,
+  // and the buttons clicked, with the time. It is saved a moment after each change. The server
+  // keeps it encrypted, for "recordHours" (72 by default). After a crash the popup's Restore puts
+  // the fields back; the clicks are only listed (pressing Save again on its own could do harm).
+  // A record is named by the date and time plus the "recordNames" values (Agent, MRN, ...): a
+  // captured value with that name, else a field on the page with that label.
+  const RECORD_SAVE_MS = 1500;
+  const RECORD_MAX_CLICKS = 200;
+  const LIST_PARTS = '[role="listbox"], .p-select-overlay, .p-autocomplete-overlay, .x-boundlist, fieldbridge-ui';
+  const recorder = {
+    id: null, key: null,   // this page's record and the names it was started with
+    clicks: [],            // buttons clicked on this page, oldest first
+    timer: null, busy: false, again: false,
+    lastSent: '', lastFields: 0, savedAt: null, error: null,
+  };
+
+  function recordingHere() {
+    if (!settings.recordForms || dead) return false;
+    const pages = String(settings.recordPages || '').split(/[\n,]+/).map((x) => x.trim()).filter(Boolean);
+    return pages.length ? pages.some((p) => urlMatches(p)) : pageTargets().length > 0;
+  }
+
+  const newRecordId = () => `${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}_${Math.random().toString(36).slice(2, 10)}`;
+
+  // A field's value as seen on screen ('' = nothing in it).
+  function recordValue(el) {
+    if (el instanceof HTMLSelectElement) {
+      const o = el.selectedOptions[0];
+      return o && o.value !== '' ? normalize(o.text) : '';
+    }
+    if (isCombo(el)) {
+      if (el.matches('.p-placeholder') || el.querySelector('.p-placeholder')) return '';
+      return normalize(el.textContent);
+    }
+    if (el.isContentEditable) return editableText(el);
+    return String(el.value ?? '');
+  }
+
+  // Everything in the form now: [{label, occurrence?, kind, value}] in page order.
+  function recordFields() {
+    const out = [];
+    const seen = new Map();   // label -> how many fields so far had it
+    const add = (label, entry) => {
+      const k = normLabel(label);
+      const n = (seen.get(k) || 0) + 1;
+      seen.set(k, n);
+      out.push({ label, ...(n > 1 ? { occurrence: n } : {}), ...entry });
+    };
+    for (const el of document.querySelectorAll(TARGETABLE)) {
+      if (el.closest(LIST_PARTS) || !isVisible(el)) continue;
+      if (el instanceof HTMLInputElement && /^(password|file|radio|checkbox|hidden|button|submit|reset|image)$/i.test(el.type || '')) continue;
+      if (el.disabled || safeMatches(el, RADIO) || safeMatches(el, CHECKBOXES)) continue;
+      const label = tidyLabel(labelOfField(el) || '');
+      if (!label) continue;
+      const value = recordValue(el);
+      // Every labelled field counts for the numbering, so "Phone (2nd)" finds the same box again.
+      if (!value.trim()) { seen.set(normLabel(label), (seen.get(normLabel(label)) || 0) + 1); continue; }
+      add(label, { kind: detectTargetKind(el), value });
+    }
+    // Radio groups: the chosen option, under the question (or, without one, the group's options).
+    const groups = new Set();
+    for (const opt of document.querySelectorAll(RADIO)) {
+      if (!isVisible(opt) || opt.closest(LIST_PARTS)) continue;
+      const group = groupOf(opt);
+      const id = group[0];
+      if (groups.has(id)) continue;
+      groups.add(id);
+      const sel = selectedIn(group);
+      if (!sel) continue;
+      let question = tidyLabel(questionBefore(group) || '');
+      // The text just before the group may be another field's label (no question of its own).
+      if (question && [...document.querySelectorAll('label')].some((l) => (l.htmlFor || l.control) && !group.some((o) => o.labels && [...o.labels].includes(l))
+        && normLabel(tidyLabel(labelText(l))) === normLabel(question))) question = '';
+      out.push({ label: question || group.map(optionLabel).join(' / '), kind: 'radio', ...(question ? { question } : { group: optionLabel(group[0]) }), value: optionLabel(sel) });
+    }
+    for (const box of document.querySelectorAll(CHECKBOXES)) {
+      if (!isVisible(box) || box.closest(LIST_PARTS)) continue;
+      const label = optionLabel(box);
+      if (label) out.push({ label, kind: 'checkbox', value: isSelected(box) ? 'ticked' : 'unticked' });
+    }
+    return out;
+  }
+
+  // The record's names: {Agent: "...", MRN: "..."}; a name with no value is left out.
+  async function recordNames() {
+    const names = Array.isArray(settings.recordNames) ? settings.recordNames : String(settings.recordNames || '').split(',');
+    const wanted = names.map((n) => String(n).trim()).filter(Boolean);
+    const out = {};
+    if (!wanted.length) return out;
+    const d = await getData(true);
+    const lookup = storedLookup(d.data);
+    const stored = d.data && d.data.fields ? Object.keys(d.data.fields) : [];
+    for (const n of wanted) {
+      const key = stored.find((k) => normLabel(k) === normLabel(n));
+      let v = key ? lookup(key) : null;
+      if (v === null || v === undefined || !String(v).trim()) {
+        const el = findTargetByLabel(n);
+        v = el ? recordValue(el) : '';
+      }
+      if (String(v ?? '').trim()) out[n] = normalize(String(v));
+    }
+    return out;
+  }
+
+  function scheduleRecord(ms = RECORD_SAVE_MS) {
+    if (!recordingHere()) return;
+    clearTimeout(recorder.timer);
+    recorder.timer = setTimeout(saveRecordNow, ms);
+  }
+
+  async function saveRecordNow() {
+    if (recorder.busy) { recorder.again = true; return; }
+    if (!recordingHere()) return;
+    recorder.busy = true;
+    try {
+      const fields = recordFields();
+      if (!fields.length && !recorder.clicks.length) return;
+      const names = await recordNames();
+      const key = Object.values(names).map(normLabel).join('|');
+      // Another case (other names) is another record; names that only now appeared (the MRN got
+      // filled in) still belong to the record this page started.
+      if (!recorder.id || (recorder.key && key && key !== recorder.key)) {
+        if (recorder.id) recorder.clicks = recorder.clicks.slice(-1);   // the click that switched cases
+        recorder.id = newRecordId();
+        recorder.lastSent = '';
+      }
+      if (key) recorder.key = key;
+      const record = {
+        keepHours: Math.max(1, Number(settings.recordHours) || DEFAULTS.recordHours),
+        url: pageHref(), title: document.title || '', names, fields, clicks: recorder.clicks,
+      };
+      const body = JSON.stringify(record);
+      if (body === recorder.lastSent) return;
+      const r = await send({ type: 'saveRecord', id: recorder.id, record });
+      if (r.ok) { recorder.lastSent = body; recorder.lastFields = fields.length; recorder.savedAt = new Date().toISOString(); recorder.error = null; }
+      else recorder.error = r.error;   // server off: tried again at the next change
+    } finally {
+      recorder.busy = false;
+      if (recorder.again) { recorder.again = false; scheduleRecord(); }
+    }
+  }
+
+  function onRecordInput(e) {
+    if (!recordingHere() || (e.target instanceof Element && e.target.closest('fieldbridge-ui'))) return;
+    scheduleRecord();
+  }
+
+  // A button (or tab, menu item, link) clicked: logged with the time.
+  function onRecordClick(e) {
+    if (!recordingHere() || !(e.target instanceof Element) || e.target.closest('fieldbridge-ui')) return;
+    const b = e.target.closest(`${BUTTONS}, [role=tab], [role=menuitem], a[href]`);
+    // A menu's own arrow or clear button is not worth listing (the choice is in the fields).
+    const menuPart = b && (b.matches('[class*="trigger"], [class*="dropdown"], [class*="clear"]') || b.closest('.p-select, .p-autocomplete, .p-dropdown, .x-form-trigger-wrap'));
+    if (b && !menuPart && !b.closest(LIST_PARTS)) {
+      const text = normalize(buttonText(b) || b.getAttribute('aria-label') || b.getAttribute('title') || '');
+      if (/[\p{L}\p{N}]/u.test(text)) {
+        recorder.clicks.push({ text: text.slice(0, 80), at: new Date().toISOString() });
+        if (recorder.clicks.length > RECORD_MAX_CLICKS) recorder.clicks.splice(0, recorder.clicks.length - RECORD_MAX_CLICKS);
+      }
+    }
+    scheduleRecord();   // a menu entry or radio clicked changes the form too
+  }
+
+  document.addEventListener('input', onRecordInput, true);
+  document.addEventListener('change', onRecordInput, true);
+  document.addEventListener('click', onRecordClick, true);
+
+  // Puts a record's fields back on this page (each frame does the fields it has). The page then
+  // carries on with the same record. Returns {restored: ["Location", "Phone (2nd)", ...]}.
+  async function restoreRecord(rec) {
+    const restored = [];
+    const keyOf = (f) => f.label + (f.occurrence > 1 ? ` (${f.occurrence}${['', 'st', 'nd', 'rd'][f.occurrence] || 'th'})` : '');
+    for (const f of (rec && rec.fields) || []) {
+      try {
+        if (f.kind === 'radio') {
+          const group = findGroup(f.question ? { question: f.question } : { group: f.group });
+          const opt = group && optionIn(group, f.value);
+          if (!opt) continue;
+          if (!isSelected(opt)) realClick(opt);
+          restored.push(keyOf(f));
+        } else if (f.kind === 'checkbox') {
+          const box = findCheckbox(f.label);
+          if (!box) continue;
+          if (isSelected(box) !== (f.value === 'ticked')) box.click();
+          restored.push(keyOf(f));
+        } else {
+          const el = findTargetByLabel(f.label, f.occurrence || 1);
+          if (!el) continue;
+          if (normLabel(recordValue(el)) === normLabel(f.value)) { restored.push(keyOf(f)); continue; }
+          const kind = ['menu', 'suggest'].includes(f.kind) ? f.kind : 'auto';
+          if (await setFieldValue(el, f.value, kind, {})) restored.push(keyOf(f));
+        }
+      } catch (e) {
+        console.warn('[FieldBridge] restoring a field failed:', e && e.message);
+      }
+    }
+    if (restored.length && rec.id) {
+      recorder.id = rec.id;
+      recorder.key = Object.values(rec.names || {}).map(normLabel).join('|') || null;
+      recorder.clicks = Array.isArray(rec.clicks) ? rec.clicks.slice() : [];
+      recorder.lastSent = '';
+      scheduleRecord();
+    }
+    return { restored };
+  }
 
   // ---------------------------------------------------------------- start
 

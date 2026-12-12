@@ -167,6 +167,8 @@ async function loadStatus() {
       setResult(NOT_RUNNING, 'bad');
       for (const id of ['sources', 'targets', 'clicks']) renderList($(id), $(id + 'Count'), [], null);
       await renderStored();   // the stored values can be changed from any page
+      renderRecording([]);
+      await renderRecords();
       return;
     }
     const error = replies.map((r) => r.mappingError || r.result.dataError).find(Boolean);
@@ -178,6 +180,8 @@ async function loadStatus() {
     await renderStored();
     await renderClicks(replies);
     renderPdf(replies.map((r) => r.result.pdf).filter(Boolean));
+    renderRecording(replies.map((r) => r.result.recording).filter(Boolean));
+    await renderRecords();
     $('updated').textContent = `checked ${new Date().toLocaleTimeString()}`;
   } finally {
     loading = false;
@@ -401,6 +405,115 @@ $('fillNow').addEventListener('click', async () => {
 });
 
 $('refresh').addEventListener('click', () => { checkServer(); loadStatus(); });
+
+// ---------------------------------------------------------------- crash recovery
+
+const when = (iso) => {
+  const d = new Date(iso);
+  return isNaN(d) ? '' : d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' }) + ' ' + d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+};
+
+// Is this page being recorded, and when was it last saved?
+function renderRecording(states) {
+  const el = $('recording');
+  if (!states.length) { el.textContent = 'This page is not recorded (only the target app\'s pages are; see Options).'; el.className = 'line'; return; }
+  const err = states.map((s) => s.error).find(Boolean);
+  const saved = states.map((s) => s.savedAt).filter(Boolean).sort().pop();
+  const fields = states.reduce((n, s) => n + (s.fields || 0), 0);
+  if (err) { el.textContent = `Recording this page, but the last save failed: ${err}`; el.className = 'line bad'; }
+  else if (saved) { el.textContent = `Recording this page: saved ${when(saved)} (${fields} field${fields === 1 ? '' : 's'}).`; el.className = 'line ok'; }
+  else { el.textContent = 'Recording this page: nothing entered yet.'; el.className = 'line'; }
+}
+
+let recordsShown = '';
+async function renderRecords(force = false) {
+  const r = await bg({ type: 'listRecords' });
+  const list = r.ok && Array.isArray(r.result) ? r.result : [];
+  const sig = JSON.stringify(list.map((x) => [x.id, x.updated]));
+  if (!force && sig === recordsShown) return;   // unchanged: keep what is open
+  recordsShown = sig;
+  $('forgetAll').disabled = !list.length;
+  renderList($('records'), $('recordsCount'), list, recordRow);
+}
+
+function recordRow(rec) {
+  const names = Object.entries(rec.names || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
+  const li = h('li', 'item');
+  const top = h('div', 'top');
+  top.append(h('span', 'name', `${when(rec.created)}${names ? ' · ' + names : ''}`));
+  li.appendChild(top);
+  line(li, `${rec.fields} field${rec.fields === 1 ? '' : 's'}, ${rec.clicks} click${rec.clicks === 1 ? '' : 's'} · last change ${when(rec.updated)} · deleted after ${when(rec.expires)}`);
+  if (rec.title) line(li, rec.title);
+  const clicks = h('details');
+  clicks.appendChild(h('summary', '', 'Fields and clicks'));
+  clicks.addEventListener('toggle', async () => {
+    if (!clicks.open || clicks.dataset.loaded) return;
+    clicks.dataset.loaded = '1';
+    const full = await bg({ type: 'getRecord', id: rec.id });
+    if (!full.ok) { clicks.appendChild(h('div', 'line bad', full.error)); return; }
+    clicks.appendChild(recordDetail(full.result));
+  });
+  const buttons = h('div', 'rec-buttons');
+  const restore = h('button', 'primary', 'Restore here');
+  restore.title = 'Fill the fields on this page with what this record holds (buttons are not clicked)';
+  const forget = h('button', '', 'Forget');
+  forget.title = 'Delete this record now';
+  restore.addEventListener('click', () => restoreRecord(rec, li));
+  forget.addEventListener('click', async () => {
+    if (!confirm('Delete this recovery record? It cannot be brought back.')) return;
+    const d = await bg({ type: 'deleteRecord', id: rec.id });
+    setResult(d.ok ? 'Recovery record deleted.' : d.error, d.ok ? 'line ok' : 'bad');
+    renderRecords(true);
+  });
+  buttons.append(restore, forget);
+  li.append(buttons, clicks);
+  return li;
+}
+
+// The fields with their values, then the buttons clicked in order (to do again by hand).
+function recordDetail(rec) {
+  const box = h('div');
+  const fl = h('ul', 'tree');
+  for (const f of rec.fields || []) fl.appendChild(h('li', '', `${f.label}${f.occurrence > 1 ? ` (${f.occurrence})` : ''}: ${f.value}`));
+  if (!(rec.fields || []).length) fl.appendChild(h('li', 'empty', 'No fields.'));
+  box.appendChild(fl);
+  box.appendChild(clickList(rec.clicks || []));
+  return box;
+}
+
+function clickList(clicks) {
+  const box = h('div');
+  box.appendChild(h('div', 'line', clicks.length ? 'Buttons clicked, in order (not clicked again by Restore):' : 'No buttons clicked.'));
+  const ol = h('ol', 'rec-clicks');
+  for (const c of clicks) ol.appendChild(h('li', '', `${new Date(c.at).toLocaleTimeString()} — ${c.text}`));
+  if (clicks.length) box.appendChild(ol);
+  return box;
+}
+
+async function restoreRecord(rec, li) {
+  const tab = await activeTab();
+  if (!tab || tab.id == null) { setResult('No active tab.', 'bad'); return; }
+  if (!confirm('Fill the fields on this page with this record? Fields it holds are overwritten; buttons are not clicked.')) return;
+  setResult('Restoring…');
+  const r = await bg({ type: 'restoreRecord', id: rec.id, tabId: tab.id });
+  if (!r.ok) { setResult(r.error, 'bad'); return; }
+  const { restored, total, missing, clicks } = r.result;
+  setResult(`Restored ${restored} of ${total} field${total === 1 ? '' : 's'}.${missing.length ? ` Not found on this page: ${missing.join(', ')}.` : ''}`,
+    restored === total ? 'line ok' : 'bad');
+  const old = li.querySelector('.restore-clicks');
+  if (old) old.remove();
+  const c = clickList(clicks);
+  c.className = 'restore-clicks';
+  li.appendChild(c);
+  loadStatus();
+}
+
+$('forgetAll').addEventListener('click', async () => {
+  if (!confirm('Delete EVERY recovery record on this PC? They cannot be brought back.')) return;
+  const d = await bg({ type: 'deleteAllRecords' });
+  setResult(d.ok ? 'All recovery records deleted.' : d.error, d.ok ? 'line ok' : 'bad');
+  renderRecords(true);
+});
 
 $('ruleView').value = ruleView;
 $('ruleView').addEventListener('change', () => {

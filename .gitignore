@@ -52,3 +52,6 @@ desktop.ini
 
 # Local samples copied from real pages
 h.html
+
+# Server data: captured values, crash-recovery records (patient data) and the mapping. Never commit.
+server/data/

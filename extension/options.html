@@ -129,6 +129,9 @@
     body.focus .map-table td.narrow, body.focus .map-table td.center { text-align: left; }
     body.focus .map-table td.tx { white-space: normal; }
     body.focus .tx-btn { max-width: 100%; }
+    #recordNames .rn { display: flex; gap: 4px; margin-bottom: 4px; }
+    #recordNames .rn input { flex: 1; }
+    #recordPages { height: 3.4em; min-height: 0; resize: vertical; }
   </style>
 </head>
 <body>
@@ -147,6 +150,30 @@
       <button id="saveSettings" class="primary">Save settings</button>
       <button id="testServer">Test connection</button>
       <span id="settingsStatus" class="status"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Crash recovery</h2>
+    <p class="help">On the target app's pages, FieldBridge keeps a record of what is in the form: every field by its label, the radio and checkbox choices, and the buttons clicked, with the time. It is saved a moment after each change, <b>encrypted</b> on this PC (only your Windows account here can read it). If the app crashes, open the case again and click <b>Restore here</b> in the popup: the fields are filled back in; the buttons clicked are only listed, to do again yourself. A record is deleted by itself once it hasn't changed for the hours below, or from the popup with <b>Forget</b>.</p>
+    <div class="grid">
+      <label for="recordForms">Keep records</label>
+      <div><label><input type="checkbox" id="recordForms"> Record the form on the target app's pages</label></div>
+      <label for="recordHours">Delete a record after</label>
+      <div><input type="number" id="recordHours" min="1" max="720" step="1"> hours without changes (72 = 3 days)</div>
+      <label>Name records by</label>
+      <div>
+        <div class="help" style="margin:0 0 4px">The date and time, plus these values. Each is a captured value with that name, or else a field on the page with that label.</div>
+        <div id="recordNames"></div>
+        <button id="addRecordName" type="button">Add a field</button>
+      </div>
+      <label for="recordPages">Record on pages</label>
+      <div><textarea id="recordPages" rows="2" placeholder="empty = every page that has targets" style="width:100%"></textarea>
+        <div class="help" style="margin:2px 0 0">One page address (or the start of one) per line, like the Page column of targets. Empty = every page FieldBridge fills.</div></div>
+    </div>
+    <div class="row">
+      <button id="saveRecording" class="primary">Save</button>
+      <span id="recordingStatus" class="status"></span>
     </div>
   </section>
 
