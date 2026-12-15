@@ -73,6 +73,15 @@ In FieldBridge's own viewer and pages with PDF.js text, a fitting template reads
 
 **Kinds (what the picked element is):** when you pick something, the panel says what FieldBridge sees, and you can change it if that's wrong. A **target** is a *Text box* (the value is typed), a *Menu* (its entries are read and the one that fits is picked; this works for `<select>`, PrimeNG-style menus and Ext JS combo boxes) or a *Box with suggestions* (typed, then a suggestion is picked). A **source** captures *text after a label (or a field's value)*, *text after words anywhere in a line*, *the selected option of a radio group*, or *whether a checkbox is ticked*; clicking a radio option or a checkbox (or its label) sets that kind and fills in the question or checkbox label. Clicks already had their Kind choice. The target's kind is also in Options → Targets, under the field label (*Decided by the field* = as before this setting existed).
 
+**Visit cards (scheduler pages that list visits as cards):** these show a date, a time, a location and orders without any label in front, so FieldBridge reads them as a whole. Use **Pick source** and click anywhere on a card: the panel lists its **Date**, **Time**, **Location**, **Order**, **Status** and **Provider** with their current values. Tick the ones you want, change the names if you like, and **Save**.
+- The values always come from the **highlighted** visit (the chosen date), not from the card you clicked, and follow along when another visit is highlighted. With none highlighted, the last values stay.
+- Status and provider are read from the text shown when you hover over an order's calendar icon, e.g. `Scheduled, Lane, MD, Alex (MD), 11:00 AM`.
+- The weekday in front of a date and the `*` in front of a location are left out (`Mon, 12/28/2026` gives `12/28/2026`). **Leave out text in brackets** turns `Follow Up Visit (LaneA)` into `Follow Up Visit`.
+- Several highlighted cards, or several orders on one, give one line each (the same text only once).
+- A value the highlighted visit doesn't have is stored as empty, so the one of an earlier visit can't stay behind.
+
+In Options → Sources the kind is *Highlighted visit card*, with the part to read next to it.
+
 **Numbered and bulleted lines:** a number or bullet typed in front of a line (`1.`, `2)`, `a)`, `•`, `-`, as in lists pasted from Word into an email) is skipped, so `1. Phone: 555-0100` works with the label `Phone`. Real numbered lists (`<ol>`) work the same way.
 
 **Instructions next to the form they fill:** when a page shows instructions ("Location: Maple Ridge" in a list) beside the form's own **Location** field, a source labelled `Location` reads the instructions, not the form field, while that field is empty or holds what FieldBridge filled in. A form field with its own value (a read-only field in a source app) is still read as before.

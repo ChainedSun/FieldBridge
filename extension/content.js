@@ -1819,6 +1819,60 @@
     el.dispatchEvent(new MouseEvent('click', o));
   }
 
+  // ---------------------------------------------------------------- visit cards (scheduler pages)
+  // One table per visit: date, time and location in its head, then a row per order. The page marks
+  // the card(s) of the chosen date; only those are read. The status and provider are not shown as
+  // text, only when hovering an order's calendar icon (its aria-label).
+  const VISIT_CARD = '.visit-card-container';
+  const VISIT_CHOSEN = '[class*="visit-card-currently-selected"]';
+
+  const chosenVisits = () => Array.from(document.querySelectorAll(VISIT_CARD)).filter((c) => c.matches(VISIT_CHOSEN) && isVisible(c) && visitPart(c, 'date')[0]);   // no date yet = still loading
+
+  // What a card says for one part: a list, as a card can hold several orders.
+  function visitPart(card, part) {
+    const head = (kind) => {
+      const el = card.querySelector(`.visit-card-header-${kind}-text, [id^="visit-card-header-"][id$="-${kind}"]`);
+      return [el ? readText(el) : ''];
+    };
+    if (part === 'date') return head(part).map((v) => v.replace(/^[A-Za-z]+\.?,\s*(?=\d)/, ''));   // without "Mon, ": date fields and formats want the date alone
+    if (part === 'time') return head(part);
+    if (part === 'location') return head(part).map((v) => v.replace(/^\*\s*/, ''));
+    const rows = Array.from(card.querySelectorAll('.orders-to-cancel-row'));
+    if (part === 'order') {
+      return rows.map((row) => {
+        const link = row.querySelector('.orders-to-cancel-order-cell .fh-btn-link, .orders-to-cancel-order-cell [data-test="atrium-link-button"]');
+        return link ? readText(link) : optionLabel(row.querySelector('input[type=checkbox]') || row);
+      });
+    }
+    if (part !== 'status' && part !== 'provider') return [];
+    return rows.map((row) => {
+      const tips = Array.from(row.querySelectorAll('.visit-list-indicators [aria-label]')).map((b) => normalize(b.getAttribute('aria-label'))).filter(Boolean);
+      return Lib.parseVisitTip(tips.find((t) => t.includes(',')) || tips[0])[part];
+    });
+  }
+
+  // One part of the highlighted card(s), each different text on its own line. undefined = no
+  // highlighted card here; "" = the card doesn't have it (stored, so an old visit's value goes).
+  function readVisit(part, dropNotes) {
+    const cards = chosenVisits();
+    if (!cards.length) return undefined;
+    const seen = new Set();
+    return cards.flatMap((c) => visitPart(c, part)).map((v) => (dropNotes ? withoutBrackets(v) : normalize(v)))
+      .filter((v) => v && !seen.has(v.toLowerCase()) && seen.add(v.toLowerCase())).join('\n');
+  }
+
+  // Choosing another visit may only move the highlight (a class), which the main observer doesn't see.
+  let visitObserver = null;
+  function watchVisits(on) {
+    if (on && !visitObserver) {
+      visitObserver = new MutationObserver((list) => { if (list.some((m) => m.target.closest(VISIT_CARD))) scheduleCapture(); });
+      visitObserver.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['class', 'aria-label'] });
+    } else if (!on && visitObserver) {
+      visitObserver.disconnect();
+      visitObserver = null;
+    }
+  }
+
   // ---------------------------------------------------------------- mapping / activity
 
   function pageSources() {
@@ -1875,6 +1929,7 @@
     const hasSources = settings.captureEnabled && (pageSources().length > 0 || pdfTemplateNames().length > 0);
     const autoFill = settings.autoFill && (pageTargets().length > 0 || pageClicks().length > 0);
 
+    watchVisits(hasSources && pageSources().some(({ src }) => Lib.sourceKind(src) === 'visit'));
     const needObserver = hasSources || autoFill;
     if (needObserver && !observer) {
       observer = new MutationObserver(onMutations);
@@ -2004,6 +2059,7 @@
         const v = longer !== null ? longer : found.value;
         return v === '' && !src.allowEmpty ? null : v;
       }
+      case 'visit': return readVisit(src.visit, !!src.dropNotes);
       default: {
         const el = locateSource(src);
         return el ? readSource(el, src) : undefined;
@@ -2992,6 +3048,13 @@
     .tick-row input { display: inline-block; width: auto; margin: 0; }
     .when-state.good { color: #18794e; }
     .when-state.bad { color: #c62828; }
+    .visit-row { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+    .visit-row input { margin: 0; flex: none; }
+    .visit-row input[type=checkbox] { width: auto; }
+    .visit-row .vname { width: 120px; }
+    .visit-row b { width: 62px; flex: none; font-weight: 500; }
+    .visit-row span { flex: 1; min-width: 0; white-space: pre-wrap; word-break: break-word; }
+    .visit-box .tick-row { margin: 10px 0 8px; }
     .lookup { margin: 2px 0 8px; font-size: 12px; }
     .lookup.good { color: #18794e; }
     .lookup.warn { color: #a15c00; }
@@ -3087,7 +3150,7 @@
           <input class="ck-only" autocomplete="off" spellcheck="false">
         </label>
       </div>
-      <label class="for-source">Source name <span class="help">(used in target templates as {name})</span>
+      <label class="for-source src-name">Source name <span class="help">(used in target templates as {name})</span>
         <input class="name" autocomplete="off" spellcheck="false" placeholder="e.g. patientName">
       </label>
       <label class="for-source">What it captures <span class="help src-seen"></span>
@@ -3096,8 +3159,14 @@
           <option value="after">Text after words anywhere in a line</option>
           <option value="radio">The selected option of a radio group</option>
           <option value="checkbox">Whether a checkbox is ticked</option>
+          <option value="visit">The highlighted visit card</option>
         </select>
       </label>
+      <div class="visit-box" hidden>
+        <div class="plabel">Values to capture <span class="help">(tick them; the names are used in targets as {name})</span></div>
+        <div class="visit-rows"></div>
+        <label class="tick-row"><input type="checkbox" class="visit-notes"> Leave out text in brackets <span class="help">(e.g. the provider code after the order)</span></label>
+      </div>
       <label class="for-label"><span class="label-cap">Label text</span> <span class="help label-help"></span>
         <input class="label" autocomplete="off" spellcheck="false" placeholder="e.g. First and Last Name">
       </label>
@@ -3255,6 +3324,7 @@
     }
     $('.tg-kind').addEventListener('change', updateNote);
     $('.until').addEventListener('input', updateLookup);
+    $('.visit-notes').addEventListener('change', updateLookup);
     $('.name').addEventListener('input', updateNote);
     $('.value').addEventListener('input', updateNote);
     $('.fill').addEventListener('change', onFillChanged);
@@ -3659,6 +3729,7 @@
     for (const n of ui.root.querySelectorAll('.for-label')) n.hidden = isClick;
     for (const n of ui.root.querySelectorAll('.for-rule')) n.hidden = isSource;
     $('.for-selector').hidden = false;
+    showVisitBox(false);
     $('.when-help').textContent = (isClick ? '(optional; empty = always.' : '(optional; empty = the default rule.')
       + ' Checkboxes, sources, fields, page text and several conditions: Save + more settings…)';
 
@@ -3690,6 +3761,16 @@
     if (point) {
       const c = caretAt(point);
       picker.clickNode = c ? c.node : null;
+    }
+    if (picker.mode === 'source' && el.closest(VISIT_CARD)) {
+      picker.choice = null;
+      $('.label').value = '';
+      $('.src-kind').value = 'visit';
+      $('.src-seen').textContent = `(FieldBridge sees ${SOURCE_SEEN.visit}; change it if that's wrong)`;
+      setupVisitRows(el);
+      onSrcKindChanged();
+      updateLookup();
+      return;
     }
     const choice = picker.mode === 'source' ? choiceOf(el) : null;
     picker.choice = choice;
@@ -3731,7 +3812,7 @@
     updateLookup();
   }
 
-  const SOURCE_SEEN = { text: 'text or a field', after: 'words in a sentence', radio: 'a radio option', checkbox: 'a checkbox' };
+  const SOURCE_SEEN = { text: 'text or a field', after: 'words in a sentence', radio: 'a radio option', checkbox: 'a checkbox', visit: 'a visit card' };
   const TARGET_SEEN = { text: 'a text box', menu: 'a menu', suggest: 'a box with suggestions' };
 
   // The radio option or checkbox a picked element is or belongs to (its label counts): { kind, el } or null.
@@ -3752,6 +3833,11 @@
   // Source kind changed: the label box asks for what that kind is found by.
   function onSrcKindChanged() {
     const k = srcKind();
+    showVisitBox(k === 'visit');
+    if (k === 'visit') {
+      if (!$('.visit-rows').children.length) setupVisitRows(picker.selected);
+      return;
+    }
     const caps = {
       text: ['Label text', '(the text right before the value; matched ignoring case, spaces and punctuation; several: Phone | Callback)'],
       after: ['Words before the value', '(found anywhere in a line, e.g. "call back at" in "Please call back at 555-0100"; the text after them is captured)'],
@@ -3763,6 +3849,94 @@
     const choice = k === 'radio' || k === 'checkbox';
     $('.src-until').hidden = choice;
     $('.for-selector').hidden = choice;
+  }
+
+  // A visit card: its own list of values replaces the name, label, selector and preview boxes.
+  function showVisitBox(on) {
+    $('.visit-box').hidden = !on;
+    if (!on) $('.visit-rows').textContent = '';
+    if (picker.mode !== 'source') { $('.preview').hidden = $('.preview').previousElementSibling.hidden = $('.more').hidden = false; return; }
+    for (const sel of ['.src-name', '.for-label', '.src-until', '.for-selector', '.preview', '.more']) $(sel).hidden = on;
+    $('.preview').previousElementSibling.hidden = on;
+  }
+
+  // One row per value of the card: tick, value, source name. The value that was clicked is ticked,
+  // and so are the ones already captured (under the name they have).
+  function setupVisitRows(el) {
+    const box = $('.visit-rows');
+    box.textContent = '';
+    const saved = {};
+    for (const [name, s] of Object.entries(mapping.sources)) {
+      if (Lib.sourceKind(s) === 'visit' && !saved[s.visit] && urlMatches(s.url)) saved[s.visit] = { name, notes: !!s.dropNotes };
+    }
+    $('.visit-notes').checked = Object.values(saved).some((s) => s.notes);
+    const clicked = clickedVisitPart(el);
+    for (const p of Lib.VISIT_PARTS) {
+      const row = document.createElement('div');
+      row.className = 'visit-row';
+      row.dataset.part = p.id;
+      const tick = Object.assign(document.createElement('input'), { type: 'checkbox', className: 'vtick', checked: p.id === clicked || !!saved[p.id] });
+      const cap = Object.assign(document.createElement('b'), { textContent: p.name });
+      const name = Object.assign(document.createElement('input'), { className: 'vname', value: saved[p.id] ? saved[p.id].name : p.source, spellcheck: false, autocomplete: 'off' });
+      name.setAttribute('aria-label', `Source name for ${p.name}`);
+      tick.setAttribute('aria-label', `Capture ${p.name}`);
+      tick.addEventListener('change', updateNote);
+      name.addEventListener('input', () => { tick.checked = true; updateNote(); });
+      name.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); savePick(); } });
+      row.append(tick, cap, document.createElement('span'), name);
+      box.appendChild(row);
+    }
+  }
+
+  function clickedVisitPart(el) {
+    if (!el || !el.closest(VISIT_CARD)) return null;
+    if (el.closest('.visit-list-indicators')) return 'status';
+    if (el.closest('.orders-to-cancel-row')) return 'order';
+    const item = el.closest('.visit-card-header-item') || el;
+    const text = item.matches('[id^="visit-card-header-"]') ? item : item.querySelector('[id^="visit-card-header-"]');
+    const part = text && item.querySelectorAll('[id^="visit-card-header-"]').length <= 1 ? text.id.split('-').pop() : '';
+    return ['date', 'time', 'location'].includes(part) ? part : null;
+  }
+
+  const visitRows = () => Array.from($('.visit-rows').children).map((row) => ({
+    part: row.dataset.part, ticked: row.querySelector('.vtick').checked, name: row.querySelector('.vname').value.trim(), shown: row.querySelector('span'),
+  }));
+
+  // The values as they would be captured now, from the highlighted card (which may not be the clicked one).
+  function updateVisitLookup() {
+    const cards = chosenVisits();
+    for (const r of visitRows()) r.shown.textContent = cards.length ? readVisit(r.part, $('.visit-notes').checked) || '(none)' : '';
+    const lookup = $('.lookup');
+    const mine = picker.selected && picker.selected.closest(VISIT_CARD);
+    const hit = !!mine && cards.includes(mine);
+    if (!cards.length) { lookup.textContent = 'No visit is highlighted on this page now. The values are captured once one is.'; lookup.className = 'lookup warn'; }
+    else if (hit || !mine) { lookup.textContent = cards.length > 1 ? `${cards.length} visits are highlighted: each different value gets its own line.` : 'These are read from the highlighted visit, whichever one that is.'; lookup.className = 'lookup good'; }
+    else { lookup.textContent = 'You clicked a visit that is not highlighted. The values come from the highlighted one (shown in orange).'; lookup.className = 'lookup warn'; }
+    picker.shown = hit ? mine : cards[0] || mine || picker.selected;
+    placeBox(picker.shown, cards.length && mine && !hit ? 'other' : null);
+    $('.box').classList.add('picked');
+    updateNote();
+  }
+
+  async function saveVisitPick() {
+    const err = $('.err');
+    const rows = visitRows().filter((r) => r.ticked);
+    if (!rows.length) { err.textContent = 'Tick at least one value.'; return; }
+    if (rows.some((r) => !r.name)) { err.textContent = 'Give every ticked value a name.'; return; }
+    if (rows.some((r) => /[{}]/.test(r.name))) { err.textContent = 'A name cannot contain { or }.'; return; }
+    if (new Set(rows.map((r) => r.name)).size < rows.length) { err.textContent = 'Two ticked values have the same name.'; return; }
+    err.textContent = '';
+    const url = $('.url').value.trim();
+    const dropNotes = $('.visit-notes').checked;
+    for (const r of rows) {
+      const reply = await send({ type: 'upsertSource', name: r.name, source: { url, visit: r.part, ...(dropNotes ? { dropNotes: true } : {}) } });
+      if (!reply.ok) { err.textContent = `${r.name}: ${reply.error}`; return; }
+      applyMapping(reply.result);
+      delete lastSent[r.name];
+    }
+    stopPicker();
+    scheduleCapture();
+    toast(`Capturing ${rows.map((r) => `"${r.name}"`).join(', ')}`);
   }
 
   // A radio / checkbox source as the panel describes it.
@@ -3876,6 +4050,7 @@
   function updateLookup() {
     if (picker.mode === 'click') { updateClickLookup(); return; }
     const isSource = picker.mode === 'source';
+    if (isSource && srcKind() === 'visit') { updateVisitLookup(); return; }
     if (isSource && (srcKind() === 'radio' || srcKind() === 'checkbox')) { updateChoiceLookup(); return; }
     const label = $('.label').value.trim();
     const sel = $('.selector').value.trim();
@@ -3999,6 +4174,9 @@
       if (Lib.clickKind(row) === 'button' && !row.onlyIfText) {
         note += (note ? ' ' : '') + 'Tip: if clicking it reloads the page, set "Only if its text contains" so it isn\'t clicked again and again.';
       }
+    } else if (picker.mode === 'source' && srcKind() === 'visit') {
+      const taken = visitRows().filter((r) => r.ticked && mapping.sources[r.name] && mapping.sources[r.name].visit !== r.part).map((r) => `"${r.name}"`);
+      if (taken.length) note = `${taken.join(', ')} already exist${taken.length > 1 ? '' : 's'} and capture${taken.length > 1 ? '' : 's'} something else; saving replaces it.`;
     } else if (picker.mode === 'source') {
       const name = $('.name').value.trim();
       if (name && mapping.sources[name]) note = `"${name}" already exists; saving replaces it.`;
@@ -4063,6 +4241,7 @@
   async function savePick(opts = {}) {
     if (picker.mode === 'click') { saveClickPick(opts); return; }
     const isSource = picker.mode === 'source';
+    if (isSource && srcKind() === 'visit') { saveVisitPick(); return; }
     const label = tidyLabel($('.label').value);
     const selector = $('.selector').value.trim();
     const url = $('.url').value.trim();

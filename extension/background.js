@@ -113,16 +113,21 @@ function placeOf(entry) {
   if (entry.group) return { group: entry.group };
   if (entry.checkbox) return { checkbox: entry.checkbox };
   if (entry.after) return { after: entry.after, ...(entry.occurrence > 1 ? { occurrence: entry.occurrence } : {}) };
+  if (entry.visit) return { visit: entry.visit };
   return entry.label ? { label: entry.label } : { selector: entry.selector };
 }
 
 async function upsertSource(name, source) {
   const m = await getMapping(true);
   const old = m.sources[name] || {};
-  const { label, selector, after, question, group, checkbox, ...extra } = old;
+  const { label, selector, after, question, group, checkbox, visit, ...extra } = old;
   if (source.after) delete extra.occurrence;   // the picker worked out which place the words are in
   delete extra.until;                          // the picker shows "Value ends before", so it decides it
   if (source.until) extra.until = source.until;
+  if (source.visit) {                          // so does "leave out text in brackets" for a visit card
+    delete extra.dropNotes;
+    if (source.dropNotes) extra.dropNotes = true;
+  }
   m.sources[name] = { url: source.url || '', ...placeOf(source), ...extra, url: source.url || '' };
   return saveMapping(m);
 }

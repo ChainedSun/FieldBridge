@@ -1733,24 +1733,26 @@ function sourceRow(name, s, m) {
 
 // What a source reads: the text after a label, the selected option of a radio group, or whether a
 // checkbox is ticked ("ticked" / "unticked"). Switching the kind keeps the text typed so far.
-const SOURCE_KINDS = [['text', 'Text after a label'], ['after', 'Text after words anywhere in a line'], ['radio', 'Selected radio option'], ['checkbox', 'Checkbox (ticked / unticked)']];
+const SOURCE_KINDS = [['text', 'Text after a label'], ['after', 'Text after words anywhere in a line'], ['radio', 'Selected radio option'], ['checkbox', 'Checkbox (ticked / unticked)'], ['visit', 'Highlighted visit card']];
 function sourceFindCell(name, s) {
   const kind = Lib.sourceKind(s);
   const kindSel = el('select', { title: 'What this source captures' });
   for (const [v, t] of SOURCE_KINDS) kindSel.append(el('option', { value: v, textContent: t }));
   kindSel.value = kind;
   const save = (change, msg = 'Saved.') => commit((mm) => { change(mm.sources[name]); }, msg, 'sourcesStatus');
-  const clearPlace = (src) => { for (const k of ['label', 'selector', 'question', 'group', 'checkbox', 'after']) delete src[k]; };
+  const clearPlace = (src) => { for (const k of ['label', 'selector', 'question', 'group', 'checkbox', 'after', 'visit']) delete src[k]; };
   kindSel.addEventListener('change', () => {
-    const text = Lib.sourcePlace(s);
+    const text = kind === 'visit' ? '' : Lib.sourcePlace(s);
     save((src) => {
       clearPlace(src);
       if (kindSel.value === 'radio') src.question = text;
       else if (kindSel.value === 'checkbox') src.checkbox = text;
       else if (kindSel.value === 'after') src.after = text;
+      else if (kindSel.value === 'visit') src.visit = 'date';
       else src.label = text;
     }, kindSel.value === 'radio' ? 'Saved: it now captures the selected option (e.g. "No").'
       : kindSel.value === 'after' ? 'Saved: it now captures the text after these words, wherever they are in a line.'
+      : kindSel.value === 'visit' ? 'Saved: it now reads the highlighted visit card. Choose which part.'
       : kindSel.value === 'checkbox' ? 'Saved: it now captures "ticked" or "unticked".' : 'Saved.');
   });
 
@@ -1770,6 +1772,12 @@ function sourceFindCell(name, s) {
       + 'The value runs to the end of that line; the target\'s Transform can cut it shorter. Several: separate them with |.';
     text.addEventListener('change', () => save((src) => { src.after = text.value.trim(); }));
     parts.push(text);
+  } else if (kind === 'visit') {
+    const part = el('select', { title: 'Which part of the highlighted visit card' });
+    for (const p of Lib.VISIT_PARTS) part.append(el('option', { value: p.id, textContent: p.name }));
+    part.value = s.visit;
+    part.addEventListener('change', () => save((src) => { src.visit = part.value; }));
+    parts.push(part);
   } else if (kind === 'checkbox') {
     const text = el('input', { type: 'text', value: s.checkbox || '', placeholder: 'Checkbox label, e.g. Interpreter Needed' });
     text.addEventListener('change', () => save((src) => { src.checkbox = text.value.trim(); }));
@@ -1790,6 +1798,8 @@ function sourceFindCell(name, s) {
       + 'several lines (line breaks kept) up to them. Several: separate them with | (the first that comes wins). Empty = the end of the line.';
     until.addEventListener('change', () => save((src) => { const v = until.value.trim(); if (v) src.until = v; else delete src.until; }));
     parts.push(until);
+  }
+  if (kind === 'text' || kind === 'after' || kind === 'visit') {
     // "Visit Type: Follow-up (if there is more than one reason…)" -> "Follow-up"
     const notes = el('input', { type: 'checkbox', checked: !!s.dropNotes });
     notes.addEventListener('change', () => save((src) => { if (notes.checked) src.dropNotes = true; else delete src.dropNotes; }));

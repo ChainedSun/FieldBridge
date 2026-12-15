@@ -65,6 +65,10 @@
     '  Instead of "label", a source can capture a choice (so a rule in the other browser can depend on it):',
     '    "question": "Are you the patient?"   the selected option of that radio group, e.g. "No" (or "group": "<one of its options>")',
     '    "checkbox": "Interpreter Needed"     "ticked" or "unticked"',
+    '  "visit": "date" instead of "label" reads the highlighted visit card of a scheduler page. Parts: date, time, location,',
+    '    order, status, provider. Several highlighted cards or orders give one line each (the same text only once). A part',
+    '    the card does not have is stored as empty text, so the last visit\'s value does not stay behind.',
+    '    "dropNotes": true leaves out brackets: "Follow Up Visit (LaneA)" -> "Follow Up Visit".',
     '  "when": a rule (see RULES), checked on the source page: the value is captured only while it is true.',
     '  "otherwise": what is stored while that rule is false (and the source is on the page):',
     '      left out = keep the last captured value;  "clear" = store empty text;  { "set": "n/a" } = store that text.',
@@ -482,12 +486,32 @@
   //   'radio'    the selected option of a radio group             { "question": "Are you the patient?" } or { "group": "<one of its options>" }
   //   'checkbox' whether a checkbox is ticked: "ticked"/"unticked" { "checkbox": "Interpreter Needed" }
   //   'after'    the text after a phrase anywhere in a line       { "after": "call back at" }
+  //   'visit'    one part of the highlighted visit card           { "visit": "date" } (see VISIT_PARTS)
   function sourceKind(src) {
     if (!isObject(src)) return 'text';
     if (src.question !== undefined || src.group !== undefined) return 'radio';
     if (src.checkbox !== undefined) return 'checkbox';
     if (src.after !== undefined) return 'after';
+    if (src.visit !== undefined) return 'visit';
     return 'text';
+  }
+
+  // The parts of a visit card a source can read, with the source name the picker suggests.
+  const VISIT_PARTS = [
+    { id: 'date', name: 'Date', source: 'visitDate' },
+    { id: 'time', name: 'Time', source: 'visitTime' },
+    { id: 'location', name: 'Location', source: 'visitLocation' },
+    { id: 'order', name: 'Order', source: 'visitOrder' },
+    { id: 'status', name: 'Status', source: 'visitStatus' },
+    { id: 'provider', name: 'Provider', source: 'visitProvider' },
+  ];
+
+  // The text shown when hovering an order's calendar icon: "Scheduled, Lane, MD, Alex (MD), 11:00 AM"
+  // -> { status: "Scheduled", provider: "Lane, MD, Alex (MD)" }.
+  function parseVisitTip(text) {
+    const s = String(text ?? '').replace(/\s+/g, ' ').trim().replace(/\s*,?\s*\d{1,2}:\d{2}\s*(?:[AP]\.?M\.?)?$/i, '');
+    const at = s.indexOf(',');
+    return at < 0 ? { status: s, provider: '' } : { status: s.slice(0, at).trim(), provider: s.slice(at + 1).trim() };
   }
 
   // Where a source is found, for showing it: the label, question, checkbox label or selector.
@@ -496,6 +520,7 @@
       case 'radio': return src.question || src.group || '';
       case 'checkbox': return src.checkbox || '';
       case 'after': return src.after || '';
+      case 'visit': return src.visit || '';
       default: return src.label || src.selector || '';
     }
   }
@@ -1163,7 +1188,7 @@
     normLabel, normalizeMapping, templateNames, renderTemplate, applyTransforms, formatDate, parseDate,
     parseSimpleValue, buildSimpleValue, valueToWays, waysToValue, cleanWhen, whenKey, describeWhen, fieldKey, clickKind, describeClick, GUIDE,
     condKind, cleanCond, whenConds, describeCond,
-    whenTree, isGroup, whenLeaves, mapLeaves, whenHolds, explainWhen, MODE_WORDS, sourceOtherwise, sourceKind, sourcePlace, sameText, SHORTCUT_ACTIONS, keyCombo, comboAllowed,
+    whenTree, isGroup, whenLeaves, mapLeaves, whenHolds, explainWhen, MODE_WORDS, sourceOtherwise, sourceKind, sourcePlace, VISIT_PARTS, parseVisitTip, sameText, SHORTCUT_ACTIONS, keyCombo, comboAllowed,
     allSourceNames, pdfTemplateFits, pdfTemplateFor, pdfRows, readPdfSource, readPdfTemplate, labelEndIn, phraseRegExp,
   };
 })(globalThis);
