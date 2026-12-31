@@ -9,6 +9,8 @@
       data\recovery\*.bin - crash-recovery records of the forms filled in (one per case), ENCRYPTED
       data\mapping.json   - which element each field is read from, and which fields it fills
                             (no patient data, so it stays readable)
+      data\diagnostics.txt - how long FieldBridge's steps take, while that is turned on in the popup
+                            (times, counts and names from the mapping; nothing from the page)
 
     Encryption: Windows DPAPI for the current user. Only this Windows account on this PC can read
     the .bin files; copied to another PC or opened by another account they are unreadable. There
@@ -27,6 +29,9 @@
       GET    /recovery/<id>   -> one record
       PUT    /recovery/<id>   -> saves a record; body {"keepHours":72, ...record...}
       DELETE /recovery/<id>   -> deletes one record;  DELETE /recovery -> deletes them all
+      GET    /diagnostics     -> {"path":"...","text":"..."}: the report of what is slow
+      POST   /diagnostics     -> body {"lines":["..."]}; adds them, each with the time
+      DELETE /diagnostics     -> clears the report
 
     Captured values are cleared when the server starts or stops. Recovery records are kept until
     they expire ("keepHours" after their last change, 72 by default) or are deleted from the popup:
@@ -55,6 +60,7 @@ $DataFile     = Join-Path $DataDir 'data.bin'
 $OldDataFile  = Join-Path $DataDir 'data.json'      # before 1.11: captured values in plain text
 $RecoveryDir  = Join-Path $DataDir 'recovery'
 $MappingFile  = Join-Path $DataDir 'mapping.json'
+$DiagFile     = Join-Path $DataDir 'diagnostics.txt'
 $DefaultKeepHours = 72
 if (-not (Test-Path -LiteralPath $RecoveryDir)) { New-Item -ItemType Directory -Path $RecoveryDir | Out-Null }
 $EmptyData    = "{`n  `"updatedAt`": null,`n  `"fields`": {}`n}"
@@ -102,6 +108,24 @@ function Read-SecretFile([string]$Path, [string]$Default) {
         Write-Log "Could not read $([System.IO.Path]::GetFileName($Path)) (made by another Windows user, or damaged)." 'Yellow'
     }
     return $Default
+}
+
+# Adds lines to the diagnostics report, with the time. Past 1 MB the older half is dropped.
+function Add-Diagnostics([string]$Body) {
+    $time = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    $text = ''
+    foreach ($l in @((ConvertFrom-JsonSafe $Body).lines)) {
+        $one = ([string]$l) -replace '\s+', ' '
+        if ($one.Length -gt 2000) { $one = $one.Substring(0, 2000) }
+        if ($one.Trim()) { $text += "$time $one`r`n" }
+    }
+    if (-not $text) { return }
+    if ((Test-Path -LiteralPath $DiagFile) -and (Get-Item -LiteralPath $DiagFile).Length -gt 1MB) {
+        $old = [System.IO.File]::ReadAllText($DiagFile, $Utf8NoBom)
+        $cut = $old.IndexOf("`n", [int]($old.Length / 2)) + 1
+        Write-TextFile $DiagFile $old.Substring($cut)
+    }
+    [System.IO.File]::AppendAllText($DiagFile, $text, $Utf8NoBom)
 }
 
 function Clear-Data {
@@ -268,7 +292,7 @@ function Invoke-Request($Context) {
     try {
         switch ("$method $path") {
             'GET /' {
-                Send-Response $Context 200 '{"name":"FieldBridge","endpoints":["GET /health","GET /data","POST /data","DELETE /data","GET /mapping","POST /mapping","GET /recovery","GET /recovery/<id>","PUT /recovery/<id>","DELETE /recovery/<id>","DELETE /recovery"]}'
+                Send-Response $Context 200 '{"name":"FieldBridge","endpoints":["GET /health","GET /data","POST /data","DELETE /data","GET /mapping","POST /mapping","GET /recovery","GET /recovery/<id>","PUT /recovery/<id>","DELETE /recovery/<id>","DELETE /recovery","GET /diagnostics","POST /diagnostics","DELETE /diagnostics"]}'
             }
             'GET /health' {
                 Send-Response $Context 200 '{"ok":true}'
@@ -297,6 +321,18 @@ function Invoke-Request($Context) {
                 if ($null -eq $parsed) { throw 'Mapping body is empty.' }
                 Write-TextFile $MappingFile $body
                 Write-Log 'Mapping saved' 'Cyan'
+                Send-Response $Context 200 '{"ok":true}'
+            }
+            'GET /diagnostics' {
+                Send-Response $Context 200 ([pscustomobject]@{ path = $DiagFile; text = [string](Read-TextFile $DiagFile '') } | ConvertTo-Json)
+            }
+            'POST /diagnostics' {
+                Add-Diagnostics (Read-Body $req)
+                Send-Response $Context 200 '{"ok":true}'
+            }
+            'DELETE /diagnostics' {
+                if (Test-Path -LiteralPath $DiagFile) { Remove-Item -LiteralPath $DiagFile -Force }
+                Write-Log 'Diagnostics report cleared' 'Yellow'
                 Send-Response $Context 200 '{"ok":true}'
             }
             'GET /recovery' {

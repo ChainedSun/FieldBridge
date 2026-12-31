@@ -17,7 +17,8 @@
   // recordForms: keep a crash-recovery record of the form on target pages (or on recordPages);
   // recordHours: how long the server keeps it; recordNames: what names a record (besides the time).
   const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {}, pdfButton: true, pdfReadOnClick: false,
-    recordForms: true, recordHours: 72, recordNames: ['Agent', 'MRN'], recordPages: '' };
+    recordForms: true, recordHours: 72, recordNames: ['Agent', 'MRN'], recordPages: '',
+    diagnostics: false };   // diagnostics: note how long each step takes in a report on the server (popup)
 
   let settings = { ...DEFAULTS };
   let mapping = Lib.normalizeMapping({});
@@ -70,6 +71,89 @@
     clearInterval(pollTimer);
     clearTimeout(captureTimer);
     clearTimeout(fillTimer);
+  }
+
+  // ---------------------------------------------------------------- diagnostics (popup: "Find out what is slow")
+
+  // How often and how long each of FieldBridge's steps runs, and when the page froze, for a report
+  // on the server. It holds times, counts, the site's host and the names in the mapping; never
+  // text or values from the page, nor its full address (which could name a patient).
+  const diag = { steps: new Map(), spans: [], depth: 0, changes: 0, frozen: 0, longest: 0, freezes: 0, observer: null, timer: null, since: 0 };
+  const diagHost = () => { try { return new URL(pageHref()).host || 'blank page'; } catch { return 'blank page'; } };
+  const diagWhere = () => `${diagHost()}${IS_TOP ? '' : ' (inner frame)'}`;
+  const sec = (ms) => (ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.round(ms)} ms`);
+
+  // Runs one step and notes its time. A step that is new here, or was slow before, is announced
+  // first: if it never comes back, the background worker still reports where it is stuck.
+  function step(name, fn) {
+    if (!settings.diagnostics || dead) return fn();
+    let s = diag.steps.get(name);
+    if (!s) diag.steps.set(name, s = { n: 0, total: 0, max: 0, top: false, ever: 0, worst: 0 });
+    const id = !s.ever || s.worst > 100 ? `${FRAME_TOKEN}/${name}` : null;
+    if (id) send({ type: 'diagStart', id, line: `${diagWhere()} | still busy after 5 s with: ${name}` });
+    const start = performance.now();
+    diag.depth++;
+    try { return fn(); } finally {
+      diag.depth--;
+      const end = performance.now();
+      const ms = end - start;
+      s.n++; s.ever++; s.total += ms; s.max = Math.max(s.max, ms); s.worst = Math.max(s.worst, ms); s.top = diag.depth === 0;
+      diag.spans.push({ name, start, end, depth: diag.depth });
+      if (diag.spans.length > 1000) diag.spans.splice(0, 500);
+      if (id) send({ type: 'diagEnd', id });
+    }
+  }
+
+  // Tasks that kept the page from reacting (any script's, not only ours), and our part in them.
+  function noteFreezes(entries) {
+    const lines = [];
+    for (const e of entries) {
+      if (e.name !== 'self') continue;   // another frame's: reported there
+      const from = e.startTime;
+      const to = e.startTime + e.duration;
+      diag.freezes++;
+      diag.frozen += e.duration;
+      diag.longest = Math.max(diag.longest, e.duration);
+      if (e.duration < 500) continue;
+      const mine = diag.spans.filter((s) => s.end > from && s.start < to).map((s) => ({ ...s, ms: Math.min(s.end, to) - Math.max(s.start, from) }));
+      const ours = mine.filter((s) => s.depth === 0).reduce((sum, s) => sum + s.ms, 0);
+      const names = mine.sort((a, b) => b.ms - a.ms).slice(0, 4).map((s) => `${s.name} ${sec(s.ms)}`);
+      lines.push(`${diagWhere()} | FROZE for ${sec(e.duration)}, FieldBridge's part: ${sec(ours)}${names.length ? ` (${names.join(', ')})` : ''}`);
+    }
+    if (lines.length) send({ type: 'diagLines', lines });
+  }
+
+  function reportSteps() {
+    const steps = [...diag.steps].filter(([, s]) => s.n);
+    const ours = steps.filter(([, s]) => s.top).reduce((sum, [, s]) => sum + s.total, 0);
+    if (ours >= 5 || diag.frozen >= 200) {
+      const top = steps.sort((a, b) => b[1].total - a[1].total).slice(0, 8)
+        .map(([name, s]) => `${name}: ${s.n}x, ${sec(s.total)}, longest ${sec(s.max)}`);
+      send({ type: 'diagLines', lines: [`${diagWhere()} | last ${Math.round((performance.now() - diag.since) / 1000)} s: page changed ${diag.changes}x, `
+        + `frozen ${sec(diag.frozen)} in ${diag.freezes} freezes (longest ${sec(diag.longest)}), FieldBridge worked ${sec(ours)}`
+        + ` | ${document.getElementsByTagName('*').length} elements${document.hidden ? ', tab not shown' : ''} | ${top.join('; ') || 'no steps'}`] });
+    }
+    for (const [, s] of diag.steps) { s.n = 0; s.total = 0; s.max = 0; }
+    Object.assign(diag, { changes: 0, frozen: 0, longest: 0, freezes: 0, since: performance.now() });
+  }
+
+  // Follows the setting: starts or stops watching.
+  function updateDiagnostics() {
+    const on = !!settings.diagnostics && !dead;
+    if (on === !!diag.timer) return;
+    if (!on) {
+      clearInterval(diag.timer);
+      diag.timer = null;
+      if (diag.observer) diag.observer.disconnect();
+      diag.observer = null;
+      return;
+    }
+    diag.since = performance.now();
+    diag.timer = setInterval(() => { if (dead) updateDiagnostics(); else reportSteps(); }, 20000);
+    try {
+      diag.observer = new PerformanceObserver((list) => noteFreezes(list.getEntries()));
+      diag.observer.observe({ type: 'longtask', buffered: true });
+    } catch { /* no such entries here: the steps are still timed */ }
   }
 
   // ---------------------------------------------------------------- helpers
@@ -1040,7 +1124,7 @@
 
   function withPageText(fn) {
     if (pageText) return fn();
-    pageText = readPageText();
+    pageText = step('collect the text', readPageText);
     try { return fn(); } finally { pageText = null; }
   }
 
@@ -1974,8 +2058,10 @@
   }
 
   function applyMapping(m) {
-    mapping = Lib.normalizeMapping(m);
-    updateActivity();
+    step('apply the mapping', () => {
+      mapping = Lib.normalizeMapping(m);
+      updateActivity();
+    });
   }
 
   async function refreshMapping(fresh = false) {
@@ -2013,6 +2099,7 @@
   }
 
   function onMutations() {
+    diag.changes++;
     scheduleCapture();
     if (settings.autoFill) scheduleFill();
   }
@@ -2044,7 +2131,7 @@
   // How long to wait before looking at the page again: 0.3 s, longer when looking took long (so it
   // never keeps a slow page busy), and at least 5 s in a tab that isn't shown.
   let captureCost = 0;   // ms the last look took
-  const captureWait = () => Math.max(300, captureCost > 133 ? Math.max(2000, captureCost * 8) : captureCost * 15, document.hidden ? 5000 : 0);
+  const captureWait = () => Math.max(300, captureCost > 133 ? Math.min(10000, Math.max(2000, captureCost * 8)) : captureCost * 15, document.hidden ? 5000 : 0);
 
   function scheduleCapture() {
     if (dead || !settings.captureEnabled || captureTimer) return;
@@ -2065,7 +2152,7 @@
 
     const changed = {};
     let any = false;
-    const now = readSourcesNow();
+    const now = step('read the page', readSourcesNow);
     const ctx = sourceRuleContext(now);
     for (const { name, src } of pageSources()) {
       const v = now[name];
@@ -2080,7 +2167,7 @@
       any = true;
     }
     // Values a PDF template reads from the PDF on this page (a page source of the same name wins).
-    for (const [name, v] of Object.entries(pdfValuesNow())) {
+    for (const [name, v] of Object.entries(step('PDF templates', pdfValuesNow))) {
       if (v === null || now[name] !== undefined || lastSent[name] === v) continue;
       changed[name] = v;
       any = true;
@@ -2101,13 +2188,13 @@
   // Sources not on screen are left out.
   function readSourcesNow() {
     const start = performance.now();
-    tidyPdfText();
+    step('PDF text', tidyPdfText);
     const now = {};
     const sources = pageSources();
     if (sources.length) {
       withPageText(() => {
         for (const { name, src } of sources) {
-          const v = readSourceNow(src);
+          const v = step(`source "${name}"`, () => readSourceNow(src));
           if (v !== undefined) now[name] = v;
         }
       });
@@ -2860,10 +2947,10 @@
     const lookup = storedLookup(d.data);
 
     // Clicks next (e.g. pre-selecting "Yes"), so the rules below already see the result.
-    const clicked = runClicks(lookup);
+    const clicked = step('auto-fill: clicks', () => runClicks(lookup));
     if (clicked.length) await new Promise((r) => setTimeout(r, 150));
 
-    const fields = fieldsOnPage(lookup);
+    const fields = step('auto-fill: rules', () => fieldsOnPage(lookup));
     // Lists hold field names so the popup can merge results from several frames.
     const result = { total: fields.length, filled: [], unchanged: [], cleared: [], missingElement: [], missingData: [], failed: [], clicked };
     if (!fields.length) return result;
@@ -2901,7 +2988,7 @@
       if (tv.value === null) { result.missingData.push(`${name} (needs ${tv.missing.join(', ')})`); continue; }
       let value = tv.value;
 
-      const el = locateTarget(target);
+      const el = step(`auto-fill: find "${name}"`, () => locateTarget(target));
       if (!el) { result.missingElement.push(name); continue; }
       value = asFilled(el, value);
 
@@ -4593,7 +4680,7 @@
     if (!recordingHere()) return;
     recorder.busy = true;
     try {
-      const fields = recordFields();
+      const fields = step('crash recovery record', recordFields);
       if (!fields.length && !recorder.clicks.length) return;
       const names = await recordNames();
       const key = Object.values(names).map(normLabel).join('|');
@@ -4699,9 +4786,11 @@
       }
       if (!changed) return;
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } // restart with the new interval
+      updateDiagnostics();
       updateActivity();
     });
 
+    updateDiagnostics();
     await refreshMapping();
 
     // Single-page apps change the URL without reloading.
@@ -4713,7 +4802,7 @@
       }
     }, 1000);
 
-    setInterval(watchPdfPreview, 1000);
+    setInterval(() => step('look for a PDF preview', watchPdfPreview), 1000);
 
     // Pick up mapping edits made from the other browser.
     setInterval(() => { if (!dead) refreshMapping(); }, 15000);

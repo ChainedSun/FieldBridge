@@ -84,6 +84,8 @@ In Options → Sources the kind is *Highlighted visit card*, with the part to re
 
 **How often pages are read:** a page is looked at again about 0.3 seconds after it changes. When looking takes long (very large pages), FieldBridge waits longer in between, usually up to 2 seconds. In a tab that isn't shown it looks at most every 5 seconds, and catches up when you leave or return to the tab. Give each source a **Page**, so it isn't looked for on every site you open.
 
+**Finding out what is slow:** tick **Find out what is slow** in the popup (under *Speed*), use the slow page for a minute or two, then click **Copy report**. The report is also in `server\data\diagnostics.txt` on the PC that runs the server. Every 20 seconds it gets a line per page with how often the page changed, how long it was frozen, how much of that was FieldBridge, and the slowest steps. Freezes of half a second or more get their own line, and a step that is still busy after 5 seconds is reported while the page hangs. It holds times, counts, site names and the names of your sources and fields: no text or values from the page, and no full addresses. Turn it off when you're done.
+
 **Numbered and bulleted lines:** a number or bullet typed in front of a line (`1.`, `2)`, `a)`, `•`, `-`, as in lists pasted from Word into an email) is skipped, so `1. Phone: 555-0100` works with the label `Phone`. Real numbered lists (`<ol>`) work the same way.
 
 **Instructions next to the form they fill:** when a page shows instructions ("Location: Maple Ridge" in a list) beside the form's own **Location** field, a source labelled `Location` reads the instructions, not the form field, while that field is empty or holds what FieldBridge filled in. A form field with its own value (a read-only field in a source app) is still read as before.
@@ -358,6 +360,7 @@ A mapping in the first version's `fields` format is converted automatically when
 | GET | `/recovery/<id>` | One record, in full. |
 | PUT | `/recovery/<id>` | Saves a record: `{"keepHours":72,"url":"…","title":"…","names":{…},"fields":[{"label","occurrence","kind","value"}],"clicks":[{"text","at"}]}`. |
 | DELETE | `/recovery/<id>` | Deletes one record. `DELETE /recovery` deletes them all. |
+| GET / POST / DELETE | `/diagnostics` | The report of what is slow: read it, add lines (`{"lines":["…"]}`), clear it. |
 
 Every request must carry the header `X-FieldBridge: 1`; anything else gets 403. Only the extension sends it, and a web page can't send it to the server without the server's permission, which it never gives. So no website can read the data, even with the server running.
 

@@ -140,7 +140,8 @@ async function checkServer() {
 }
 
 async function loadSettings() {
-  const s = await chrome.storage.local.get(['captureEnabled', 'autoFill']);
+  const s = await chrome.storage.local.get(['captureEnabled', 'autoFill', 'diagnostics']);
+  $('diagnostics').checked = !!s.diagnostics;
   $('captureEnabled').checked = s.captureEnabled !== false;
   $('autoFill').checked = !!s.autoFill;
 }
@@ -513,6 +514,27 @@ $('forgetAll').addEventListener('click', async () => {
   const d = await bg({ type: 'deleteAllRecords' });
   setResult(d.ok ? 'All recovery records deleted.' : d.error, d.ok ? 'line ok' : 'bad');
   renderRecords(true);
+});
+
+// ---- diagnostics: a report of what takes long, kept by the server
+
+$('diagnostics').addEventListener('change', async (e) => {
+  const on = e.target.checked;
+  await chrome.storage.local.set({ diagnostics: on });
+  const r = await bg({ type: 'diagNote', line: `---- timing turned ${on ? 'on' : 'off'}, FieldBridge ${chrome.runtime.getManifest().version}` });
+  setResult(r.ok ? (on ? 'Timing is on. Use the slow page, then come back and click Copy report.' : 'Timing is off. The report is kept until you clear it.')
+    : `The report can't be saved: ${r.error} (An older server needs the update and a restart.)`, r.ok ? 'line ok' : 'bad');
+});
+$('diagCopy').addEventListener('click', async () => {
+  const r = await bg({ type: 'diagReport' });
+  if (!r.ok) { setResult(r.error, 'bad'); return; }
+  if (!r.result.text) { setResult('The report is empty.'); return; }
+  try { await navigator.clipboard.writeText(r.result.text); } catch (e) { setResult(`Could not copy it (${e.message}). It is in ${r.result.path}`, 'bad'); return; }
+  setResult(`Report copied. It is also in ${r.result.path}`, 'line ok');
+});
+$('diagClear').addEventListener('click', async () => {
+  const r = await bg({ type: 'diagClear' });
+  setResult(r.ok ? 'Report cleared.' : r.error, r.ok ? 'line ok' : 'bad');
 });
 
 $('ruleView').value = ruleView;

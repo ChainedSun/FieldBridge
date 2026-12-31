@@ -277,7 +277,26 @@ chrome.commands.onCommand.addListener((command, tab) => {
 // A recorded field's name as shown in the popup: "Location", "Phone (2nd)".
 const recordFieldKey = (f) => f.label + (f.occurrence > 1 ? ` (${f.occurrence}${['', 'st', 'nd', 'rd'][f.occurrence] || 'th'})` : '');
 
+// Diagnostics: steps announced by a page that have not ended yet. One that takes over 5 s is
+// reported now, as a page that hangs can't report anything itself.
+const diagRunning = new Map();   // id -> timer
+const diagSave = (lines) => api('POST', '/diagnostics', { lines }).catch(() => {});
+function diagStart({ id, line }) {
+  clearTimeout(diagRunning.get(id));
+  diagRunning.set(id, setTimeout(() => { diagRunning.delete(id); diagSave([line]); }, 5000));
+}
+function diagEnd({ id }) {
+  clearTimeout(diagRunning.get(id));
+  diagRunning.delete(id);
+}
+
 const handlers = {
+  diagStart,
+  diagEnd,
+  diagLines: (msg) => diagSave(msg.lines),
+  diagReport: () => api('GET', '/diagnostics'),
+  diagClear: () => api('DELETE', '/diagnostics'),
+  diagNote: (msg) => api('POST', '/diagnostics', { lines: [msg.line] }),
   health: () => api('GET', '/health'),
   getSettings: () => getSettings(),
   getMapping: (msg) => getMapping(!!msg.fresh),
