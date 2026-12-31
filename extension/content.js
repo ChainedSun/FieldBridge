@@ -12,11 +12,12 @@
   const Lib = globalThis.FieldBridgeLib;
   const { normLabel } = Lib;
   // shortcuts: action id -> key combo, e.g. { "fillNow": "Ctrl+Shift+F" } (set in Options -> Shortcuts).
+  // readPdfs: read PDFs shown in web pages at all (popup).
   // pdfButton: show "Read PDF text" over PDF previews that keep their text out of the page (Outlook);
   // pdfReadOnClick: read such a preview the first time it is clicked.
   // recordForms: keep a crash-recovery record of the form on target pages (or on recordPages);
   // recordHours: how long the server keeps it; recordNames: what names a record (besides the time).
-  const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {}, pdfButton: true, pdfReadOnClick: false,
+  const DEFAULTS = { captureEnabled: true, autoFill: false, pollSeconds: 2, shortcuts: {}, readPdfs: true, pdfButton: true, pdfReadOnClick: false,
     recordForms: true, recordHours: 72, recordNames: ['Agent', 'MRN'], recordPages: '',
     diagnostics: false };   // diagnostics: note how long each step takes in a report on the server (popup)
 
@@ -34,6 +35,7 @@
   let fillRetry = false;                // ... and whether trying again later may help
   let cachedData = null;                // last data.json fetched for filling
   let observer = null;
+  let attrObserver = null;              // sees looks change (shown, hidden, chosen), for auto-fill only
   let captureTimer = null;
   let captureBusy = false;
   let captureAgain = false;
@@ -68,6 +70,8 @@
   function shutDown() {
     dead = true;
     if (observer) observer.disconnect();
+    if (attrObserver) attrObserver.disconnect();
+    keptText = null;
     clearInterval(pollTimer);
     clearTimeout(captureTimer);
     clearTimeout(fillTimer);
@@ -160,6 +164,8 @@
 
   // The page's address for matching. The FieldBridge PDF viewer sets its own:
   // https://fieldbridge.pdf/<file name>, so a Page of "fieldbridge.pdf" matches every PDF opened there.
+  // Off = PDFs in web pages are left alone. FieldBridge's own PDF viewer always reads its PDF.
+  const readsPdfs = () => settings.readPdfs !== false || !!globalThis.__fieldbridgePage;
   function pageHref() { return globalThis.__fieldbridgePage || location.href; }
 
   const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -320,6 +326,7 @@
   // Add the line breaks and spaces to every PDF text layer that changed since last time.
   // Returns how many lines of PDF text the page has (0 = none).
   function tidyPdfText() {
+    if (!readsPdfs()) return 0;
     let total = 0;
     for (const layer of findTextLayers()) {
       const runs = layerRuns(layer);
@@ -365,6 +372,7 @@
 
   // What the popup says about PDFs here: lines read, or why none could be.
   function pdfReport() {
+    if (!readsPdfs()) return null;
     const lines = tidyPdfText();
     const embedded = document.querySelector('embed[type="application/pdf"], object[type="application/pdf"], embed[src*=".pdf" i], iframe[src*=".pdf" i]');
     if (lines) return { lines };
@@ -585,7 +593,7 @@
 
   // A shown PDF preview that keeps its text out of the page: a PDF viewer box with big pictures and no text.
   function findPdfPreview() {
-    if (!document.body) return null;
+    if (!document.body || !readsPdfs()) return null;
     for (const box of document.querySelectorAll(PDF_PREVIEW)) {
       if (box.parentElement && box.parentElement.closest(PDF_PREVIEW)) continue;   // the outermost one
       if (!isVisible(box)) continue;
@@ -618,6 +626,7 @@
   // The PDF text to read templates from right now: the text layers, or text copied from the
   // preview while that preview still shows the same PDF.
   function currentPdfText() {
+    if (!readsPdfs()) return '';
     const fromLayers = layersText();
     if (fromLayers) return fromLayers;
     if (!pdf.text) return '';
@@ -736,9 +745,15 @@
   }
 
   // Every second: the "Read PDF text" button over a preview that keeps its text out of the page.
+  // On a page where looking takes long, less often (at most 2% of the time, at least every 10 s).
+  let pdfLookNext = 0;
   function watchPdfPreview() {
     if (dead || document.hidden) return;
+    const start = performance.now();
+    if (settings.pdfButton !== false && !picker.active && start < pdfLookNext) return;
     const box = settings.pdfButton === false || picker.active ? null : findPdfPreview();
+    const end = performance.now();
+    pdfLookNext = end + Math.min(10000, (end - start) * 50) - 100;   // (it is asked once a second)
     if (!box) { if (ui.root) $('.pdfbtn').style.display = 'none'; return; }
     ensureUi();
     const btn = $('.pdfbtn');
@@ -1103,28 +1118,47 @@
   //   texts: [{ node, t, at }], t = its letters and digits, at = where t starts in "all"
   //   all:   all of it as one string. Words that are not in it are not on the page.
   //   lines: line element -> its lines of text (worked out when asked for)
-  // Holds only while nothing changes, so it is kept for one pass over the sources (withPageText).
+  //   byText: t -> its texts
+  // "keptText" is kept until something on the page changes (the observer says so), and shared by
+  // the sources, clicks, rules and fields. "lines" depend on how the page is laid out, which can
+  // change unseen, so they are kept only for one pass over the sources (withPageText).
   let pageText = null;
+  let keptText = null;
+
+  function currentPageText() {
+    // Changes the observer has seen but not reported yet.
+    if (observer && observer.takeRecords().length) onMutations();
+    const kept = keptText || step('collect the text', readPageText);
+    keptText = observer ? kept : null;    // nobody watches the page: read it again next time
+    return { ...kept, lines: new Map() };
+  }
 
   function readPageText() {
     const texts = [];
+    const byText = new Map();
     let all = '';
     if (document.body) {
+      // With PDF reading off, the text of a PDF shown in the page doesn't count as page text.
+      const skip = readsPdfs() ? [] : [...document.querySelectorAll(PDF_LAYER + ', ' + PDF_MARK)];
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
       let node;
       while ((node = walker.nextNode())) {
         const t = normLabel(node.nodeValue);
         if (!t || !node.parentElement || SKIP_TAGS.has(node.parentElement.localName)) continue;
-        texts.push({ node, t, at: all.length });
+        if (skip.length && skip.some((l) => l.contains(node))) continue;
+        const entry = { node, t, at: all.length };
+        texts.push(entry);
+        const same = byText.get(t);
+        if (same) same.push(entry); else byText.set(t, [entry]);
         all += t;
       }
     }
-    return { texts, all, lines: new Map() };
+    return { texts, all, byText };
   }
 
   function withPageText(fn) {
     if (pageText) return fn();
-    pageText = step('collect the text', readPageText);
+    pageText = currentPageText();
     try { return fn(); } finally { pageText = null; }
   }
 
@@ -1152,11 +1186,13 @@
   // nodes, which is cheap, and only checks elements whose text could still be the label.
   function* textLabelElements(want) {
     if (!want || !document.body) return;
-    const page = pageText || readPageText();
+    const page = pageText || currentPageText();
     if (!page.all.includes(want)) return;
     const seen = new Set();
-    for (const { node, t } of page.texts) {
-      if (!want.startsWith(t)) continue;
+    const starts = [];   // the texts the label can begin with, in page order
+    for (let n = 1; n <= want.length; n++) starts.push(...(page.byText.get(want.slice(0, n)) || []));
+    starts.sort((a, b) => a.at - b.at);
+    for (const { node } of starts) {
       let el = node.parentElement;
       for (let depth = 0; el && el !== document.body && depth < 4; depth++, el = el.parentElement) {
         if (seen.has(el)) break;
@@ -1483,7 +1519,7 @@
   // Every place the words appear, in page order (for the first phrase of a "|" list that is on
   // the page): { line, seg, value }, seg = the line of text they are in.
   function* afterMatches(phrase, dropNotes = false) {
-    const page = pageText || readPageText();
+    const page = pageText || currentPageText();
     let spares = null;   // places that are only a form's own empty field label (used when nothing else is found)
     for (const one of labelChoices(phrase)) {
       const waiting = [];
@@ -1556,7 +1592,7 @@
   function linesStartingWith(want) {
     const out = [];
     if (!want || !document.body) return out;
-    const page = pageText || readPageText();
+    const page = pageText || currentPageText();
     if (!page.all.includes(want)) return out;
     const seen = new Set();
     for (const entry of page.texts) {
@@ -2059,6 +2095,8 @@
 
   function applyMapping(m) {
     step('apply the mapping', () => {
+      const text = JSON.stringify(m);
+      if (text !== mappingText) { mappingText = text; fillNeeded = true; }
       mapping = Lib.normalizeMapping(m);
       updateActivity();
     });
@@ -2073,7 +2111,7 @@
   // Start/stop the observer and poll timer depending on what this page needs.
   function updateActivity() {
     if (dead) return;
-    const hasSources = settings.captureEnabled && (pageSources().length > 0 || pdfTemplateNames().length > 0);
+    const hasSources = settings.captureEnabled && (pageSources().length > 0 || (readsPdfs() && pdfTemplateNames().length > 0));
     const autoFill = settings.autoFill && (pageTargets().length > 0 || pageClicks().length > 0);
 
     watchVisits(hasSources && pageSources().some(({ src }) => Lib.sourceKind(src) === 'visit'));
@@ -2084,11 +2122,19 @@
     } else if (!needObserver && observer) {
       observer.disconnect();
       observer = null;
+      keptText = null;
+    }
+    if (autoFill && !attrObserver) {
+      attrObserver = new MutationObserver(() => { fillNeeded = true; });
+      attrObserver.observe(document.documentElement, { attributes: true, subtree: true });
+    } else if (!autoFill && attrObserver) {
+      attrObserver.disconnect();
+      attrObserver = null;
     }
 
     if (autoFill && !pollTimer) {
       const ms = Math.max(1, Number(settings.pollSeconds) || DEFAULTS.pollSeconds) * 1000;
-      pollTimer = setInterval(() => runFill({ force: false, fetch: true }), ms);
+      pollTimer = setInterval(() => runFill({ force: false, fetch: true, poll: true }), ms);
       runFill({ force: false, fetch: true });
     } else if (!autoFill && pollTimer) {
       clearInterval(pollTimer);
@@ -2100,6 +2146,8 @@
 
   function onMutations() {
     diag.changes++;
+    keptText = null;
+    fillNeeded = true;
     scheduleCapture();
     if (settings.autoFill) scheduleFill();
   }
@@ -2112,11 +2160,12 @@
   // (this is what refills fields when you switch the option).
   const onUserChoice = () => {
     if (picker.active) return;
+    fillNeeded = true;
     // A source's rule, or a radio / checkbox source, may have changed (that only changes a class).
     if (pageSources().some(({ src }) => Lib.cleanWhen(src.when) || Lib.sourceKind(src) !== 'text')) setTimeout(scheduleCapture, 120);
     if (!settings.autoFill) return;
     if (!mapping.targets.some((t) => Lib.cleanWhen(t.when)) && !mapping.clicks.some((c) => Lib.cleanWhen(c.when))) return;
-    setTimeout(scheduleFill, 120);
+    setTimeout(() => scheduleFill(true), 120);
   };
   document.addEventListener('click', onUserChoice, true);
   document.addEventListener('input', onUserChoice, true);   // rules can depend on what is typed in a field
@@ -2243,9 +2292,23 @@
 
   // ---------------------------------------------------------------- fill
 
-  function scheduleFill() {
-    if (dead || fillTimer) return;
-    fillTimer = setTimeout(() => { fillTimer = null; runFill({ force: false, fetch: false }); }, 500);
+  let fillNeeded = true;      // something changed since the last pass, or it left something to do
+  let fillCost = 0;           // ms the last pass took
+  let fillAt = -Infinity;     // when it started
+  let fillData = null;        // the captured values it saw
+  let mappingText = '';
+
+  // How long after a page change to fill: 0.5 s, longer when a pass takes long.
+  const fillWait = () => Math.max(500, fillCost > 133 ? Math.min(10000, Math.max(2000, fillCost * 8)) : fillCost * 15);
+  // How often to look anyway when nothing seems to have changed (a script can change a field without
+  // a trace): at most 1% of the time, and at least every 10 s.
+  const fillCheckWait = () => Math.min(10000, fillCost * 100);
+
+  // soon: after your own click or key press, which shouldn't wait for a slow page.
+  function scheduleFill(soon = false) {
+    if (dead || (fillTimer && !soon)) return;
+    clearTimeout(fillTimer);
+    fillTimer = setTimeout(() => { fillTimer = null; runFill({ force: false, fetch: false }); }, soon ? 500 : fillWait());
   }
 
   function nativeSetValue(proto, el, value) {
@@ -2816,6 +2879,7 @@
             realClick(el);
             log(el);
           } else {
+            fillNeeded = true;
             clickSeen.delete(handledKey);
             clickedShown.delete(handledKey);
           }
@@ -2941,16 +3005,33 @@
 
   // force: overwrite even if we filled this element with the same value before, or it has focus.
   // fetch: get fresh data from the server (otherwise reuse the last fetch).
-  async function runFill({ force, fetch }) {
+  // poll: the regular look every few seconds; it stops here when nothing changed since the last one.
+  async function runFill({ force, fetch, poll = false }) {
     // Captured values first: rules can depend on them ("callNumber has text").
     const d = (pageTargets().length || pageClicks().length) ? await getData(fetch) : { data: null };
+    const data = d.error ? 'error' : JSON.stringify(d.data);
+    if (poll && data === fillData
+      && (fillTimer || performance.now() - fillAt < (fillNeeded ? fillWait() : fillCheckWait()))) return null;
+    fillData = data;
+    fillAt = performance.now();
+    fillNeeded = false;
+    let cost = 0;
+    const timed = (name, fn) => {
+      const start = performance.now();
+      try { return step(name, fn); } finally { cost += performance.now() - start; }
+    };
+    try { return await fillPass(d, force, timed); } finally { fillCost = cost; }
+  }
+
+  async function fillPass(d, force, timed) {
     const lookup = storedLookup(d.data);
 
     // Clicks next (e.g. pre-selecting "Yes"), so the rules below already see the result.
-    const clicked = step('auto-fill: clicks', () => runClicks(lookup));
+    const clicked = timed('auto-fill: clicks', () => runClicks(lookup));
+    if (clicked.length) fillNeeded = true;
     if (clicked.length) await new Promise((r) => setTimeout(r, 150));
 
-    const fields = step('auto-fill: rules', () => fieldsOnPage(lookup));
+    const fields = timed('auto-fill: rules', () => fieldsOnPage(lookup));
     // Lists hold field names so the popup can merge results from several frames.
     const result = { total: fields.length, filled: [], unchanged: [], cleared: [], missingElement: [], missingData: [], failed: [], clicked };
     if (!fields.length) return result;
@@ -2962,7 +3043,7 @@
 
       if (!target) {
         // No rule applies right now: clear the field, but only if it still holds what we put in.
-        const el = locateTarget(field.rules[0]);
+        const el = timed(`auto-fill: find "${name}"`, () => locateTarget(field.rules[0]));
         if (el && lastFilled.has(el) && currentValueOf(el) === lastFilled.get(el) && currentValueOf(el) !== '') {
           setFieldValue(el, '');
           lastFilled.delete(el);
@@ -2979,32 +3060,37 @@
       // Transforms that look at the field's dropdown list need it read first (opening it once if needed).
       let env = {};
       if (Lib.usesList(target.transform, mapping.formats)) {
-        const field = locateTarget(target);
-        if (field && Lib.renderTemplate(target.value, lookup).value !== null && (force || document.activeElement !== field)) {
-          env = { listOptions: await listOptionsFor(field, target, true) };
+        const field = timed(`auto-fill: find "${name}"`, () => locateTarget(target));
+        if (field && Lib.renderTemplate(target.value, lookup).value !== null) {
+          if (force || document.activeElement !== field) env = { listOptions: await listOptionsFor(field, target, true) };
+          if (!env.listOptions || !env.listOptions.length) fillNeeded = true;   // not read yet: try again
         }
       }
       const tv = targetValue(target, lookup, env);
       if (tv.value === null) { result.missingData.push(`${name} (needs ${tv.missing.join(', ')})`); continue; }
       let value = tv.value;
 
-      const el = step(`auto-fill: find "${name}"`, () => locateTarget(target));
+      const el = timed(`auto-fill: find "${name}"`, () => locateTarget(target));
       if (!el) { result.missingElement.push(name); continue; }
       value = asFilled(el, value);
 
       const ruleChanged = lastRule.has(el) && lastRule.get(el) !== ruleId;
       const failKey = ruleId + '|' + value;
       if (!force) {
-        if (document.activeElement === el) continue; // don't fight someone typing in it
+        if (document.activeElement === el) {   // don't fight someone typing in it
+          if (ruleChanged || lastFilled.get(el) !== value) fillNeeded = true;
+          continue;
+        }
         if (!ruleChanged && lastFilled.get(el) === value) { result.unchanged.push(name); continue; }
         if (currentValueOf(el) === value) { lastFilled.set(el, value); lastRule.set(el, ruleId); result.unchanged.push(name); continue; }
         // Failed before with this same value: not again every few seconds (it would open the menu each time).
         const old = failedFill.get(el);
         const wait = old && old.retry && old.tries <= FILL_RETRY_MS.length ? FILL_RETRY_MS[old.tries - 1] : Infinity;
-        if (old && old.key === failKey && Date.now() - old.at < wait) { result.failed.push(old.why ? `${name} (${old.why})` : name); continue; }
+        if (old && old.key === failKey && Date.now() - old.at < wait) { if (wait !== Infinity) fillNeeded = true; result.failed.push(old.why ? `${name} (${old.why})` : name); continue; }
       }
 
       const before = failedFill.get(el);
+      fillNeeded = true;   // look once more after filling: other rules may depend on this field
       fillProblem = '';
       fillRetry = false;
       if (await setFieldValue(el, value, Lib.targetKind(target), target)) {
@@ -4785,6 +4871,7 @@
         if (changes[key]) { settings[key] = changes[key].newValue; changed = true; }
       }
       if (!changed) return;
+      if (changes.readPdfs) { keptText = null; pdfLookNext = 0; }
       if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } // restart with the new interval
       updateDiagnostics();
       updateActivity();

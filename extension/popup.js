@@ -140,7 +140,8 @@ async function checkServer() {
 }
 
 async function loadSettings() {
-  const s = await chrome.storage.local.get(['captureEnabled', 'autoFill', 'diagnostics']);
+  const s = await chrome.storage.local.get(['captureEnabled', 'autoFill', 'readPdfs', 'diagnostics']);
+  $('readPdfs').checked = s.readPdfs !== false;
   $('diagnostics').checked = !!s.diagnostics;
   $('captureEnabled').checked = s.captureEnabled !== false;
   $('autoFill').checked = !!s.autoFill;
@@ -332,6 +333,11 @@ async function startPicker(mode) {
 }
 
 $('captureEnabled').addEventListener('change', (e) => chrome.storage.local.set({ captureEnabled: e.target.checked }));
+$('readPdfs').addEventListener('change', async (e) => {
+  await chrome.storage.local.set({ readPdfs: e.target.checked });
+  setResult(e.target.checked ? 'PDFs are read again.' : 'PDFs are no longer read.');
+  setTimeout(loadStatus, 300);
+});
 $('autoFill').addEventListener('change', (e) => chrome.storage.local.set({ autoFill: e.target.checked }));
 $('pickSource').addEventListener('click', () => startPicker('source'));
 $('pickTarget').addEventListener('click', () => startPicker('target'));
@@ -358,6 +364,7 @@ $('pdfCheck').addEventListener('click', async (e) => {
   try { frames = (await chrome.webNavigation.getAllFrames({ tabId: tab.id })) || frames; } catch { /* top only */ }
   const site = (url) => { try { const u = new URL(url); return u.protocol === 'http:' || u.protocol === 'https:' ? u.protocol + '//' + u.host : u.protocol; } catch { return '?'; } };
   const out = [`FieldBridge ${chrome.runtime.getManifest().version} PDF check: ${frames.length} frame(s) in this tab`];
+  if (!$('readPdfs').checked) out.push('"Read PDFs" is OFF in the popup, so PDFs in web pages are not read.');
   for (const f of frames) {
     const view = viewerIn(tab);
     const r = view ? await view.__fieldbridgeMessage({ type: 'pdfCheck' }).catch(() => null)

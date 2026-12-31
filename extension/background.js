@@ -234,6 +234,10 @@ async function runAction(action, tab) {
       }
     }
     case 'readPdf': {
+      if ((await chrome.storage.local.get(['readPdfs'])).readPdfs === false) {
+        await say('PDF reading is off. Tick "Read PDFs" in the FieldBridge popup to turn it on.', true);
+        return true;
+      }
       // The frame where the key was pressed had no PDF: ask every frame (the first with one reads it).
       if (tabId == null) return false;
       let frames = [{ frameId: 0 }];
