@@ -82,6 +82,8 @@ In FieldBridge's own viewer and pages with PDF.js text, a fitting template reads
 
 In Options → Sources the kind is *Highlighted visit card*, with the part to read next to it.
 
+**How often pages are read:** a page is looked at again about 0.3 seconds after it changes. When looking takes long (very large pages), FieldBridge waits longer in between, usually up to 2 seconds. In a tab that isn't shown it looks at most every 5 seconds, and catches up when you leave or return to the tab. Give each source a **Page**, so it isn't looked for on every site you open.
+
 **Numbered and bulleted lines:** a number or bullet typed in front of a line (`1.`, `2)`, `a)`, `•`, `-`, as in lists pasted from Word into an email) is skipped, so `1. Phone: 555-0100` works with the label `Phone`. Real numbered lists (`<ol>`) work the same way.
 
 **Instructions next to the form they fill:** when a page shows instructions ("Location: Maple Ridge" in a list) beside the form's own **Location** field, a source labelled `Location` reads the instructions, not the form field, while that field is empty or holds what FieldBridge filled in. A form field with its own value (a read-only field in a source app) is still read as before.

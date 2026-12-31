@@ -195,6 +195,7 @@
     let placed = 0;
     for (const k of kids.slice(0, 30)) {
       if (!k.textContent.trim() || k.querySelector('input, textarea, select, img, button')) continue;
+      if (k.matches('[tabindex], [role=row], [role=gridcell], [role=option], [role=listitem], [role=button]')) continue;   // a list, grid or calendar
       const cs = getComputedStyle(k);
       if (cs.position === 'absolute') placed++;
     }
@@ -244,8 +245,11 @@
       layer.querySelectorAll('[data-fb]').forEach((n) => n.remove());
       let lines = runs.length ? 1 : 0;
       let prev = null;
-      for (const run of runs) {
-        const r = run.getBoundingClientRect();
+      // Measured all at once before anything is added: measuring after each addition makes the
+      // browser lay out the whole page again every time (minutes on a page with thousands of pieces).
+      const rects = runs.map((run) => run.getBoundingClientRect());
+      for (const [i, run] of runs.entries()) {
+        const r = rects[i];
         if (prev && r.height && prev.r.height) {
           const h = Math.min(r.height, prev.r.height);
           let sameLine = Math.abs((r.top + r.bottom) / 2 - (prev.r.top + prev.r.bottom) / 2) < h * 0.5;
@@ -1009,18 +1013,66 @@
   const FILLABLE = 'input:not([type=hidden]):not([type=button]):not([type=submit]):not([type=reset]):not([type=image]),textarea,select,[contenteditable=""],[contenteditable="true"]';
   const SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'option', 'select', 'textarea', 'title']);
 
+  // ---------------------------------------------------------------- the page's text, read once
+
+  // Every text on the page in order, normalized, so that many sources can be looked up in one go:
+  //   texts: [{ node, t, at }], t = its letters and digits, at = where t starts in "all"
+  //   all:   all of it as one string. Words that are not in it are not on the page.
+  //   lines: line element -> its lines of text (worked out when asked for)
+  // Holds only while nothing changes, so it is kept for one pass over the sources (withPageText).
+  let pageText = null;
+
+  function readPageText() {
+    const texts = [];
+    let all = '';
+    if (document.body) {
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      let node;
+      while ((node = walker.nextNode())) {
+        const t = normLabel(node.nodeValue);
+        if (!t || !node.parentElement || SKIP_TAGS.has(node.parentElement.localName)) continue;
+        texts.push({ node, t, at: all.length });
+        all += t;
+      }
+    }
+    return { texts, all, lines: new Map() };
+  }
+
+  function withPageText(fn) {
+    if (pageText) return fn();
+    pageText = readPageText();
+    try { return fn(); } finally { pageText = null; }
+  }
+
+  // The texts in which these words start, in page order.
+  function textsHolding(page, want) {
+    const out = [];
+    for (let pos = page.all.indexOf(want); pos >= 0; pos = page.all.indexOf(want, pos + 1)) {
+      let lo = 0;
+      let hi = page.texts.length - 1;
+      while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (page.texts[mid].at <= pos) lo = mid; else hi = mid - 1; }
+      if (out[out.length - 1] !== page.texts[lo]) out.push(page.texts[lo]);
+    }
+    return out;
+  }
+
+  function linesOf(line, page = pageText) {
+    if (!page) return lineSegments(line);
+    if (!page.lines.has(line)) page.lines.set(line, lineSegments(line));
+    return page.lines.get(line);
+  }
+
   // ---------------------------------------------------------------- locating by label
 
   // Elements whose whole text normalizes to `want` (e.g. "First and<br>Last Name:"). Walks text
   // nodes, which is cheap, and only checks elements whose text could still be the label.
   function* textLabelElements(want) {
     if (!want || !document.body) return;
+    const page = pageText || readPageText();
+    if (!page.all.includes(want)) return;
     const seen = new Set();
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
-      const t = normLabel(node.nodeValue);
-      if (!t || !want.startsWith(t)) continue;
+    for (const { node, t } of page.texts) {
+      if (!want.startsWith(t)) continue;
       let el = node.parentElement;
       for (let depth = 0; el && el !== document.body && depth < 4; depth++, el = el.parentElement) {
         if (seen.has(el)) break;
@@ -1347,6 +1399,7 @@
   // Every place the words appear, in page order (for the first phrase of a "|" list that is on
   // the page): { line, seg, value }, seg = the line of text they are in.
   function* afterMatches(phrase, dropNotes = false) {
+    const page = pageText || readPageText();
     let spares = null;   // places that are only a form's own empty field label (used when nothing else is found)
     for (const one of labelChoices(phrase)) {
       const waiting = [];
@@ -1354,19 +1407,17 @@
       const re = phrasePattern(one);
       if (!re || !document.body) continue;
       const want = normLabel(one);
-      const lines = new Map();   // line element -> its lines of text
       const done = new Set();    // lines of text already looked at
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-      let node;
-      while ((node = walker.nextNode())) {
-        if (!/[\p{L}\p{N}]/u.test(node.nodeValue)) continue;
-        const parent = node.parentElement;
-        if (!parent || SKIP_TAGS.has(parent.localName)) continue;
-        const line = lineOf(parent) || parent;
-        if (!lines.has(line)) lines.set(line, isVisible(line) ? lineSegments(line) : []);
-        const segs = lines.get(line);
-        const k = segs.findIndex((seg) => seg.some((p) => p.node === node));
-        if (k < 0 || done.has(segs[k])) continue;
+      // Only the lines where the words can be, instead of every line of the page.
+      const places = textsHolding(page, want).flatMap(({ node }) => {
+        const line = lineOf(node.parentElement) || node.parentElement;
+        if (!line || !isVisible(line)) return [];
+        const segs = linesOf(line, page);
+        // Preformatted text holds several lines in one piece: look at each of them.
+        return segs.map((seg, k) => ({ line, segs, k })).filter(({ k }) => segs[k].some((p) => p.node === node));
+      });
+      for (const { line, segs, k } of places) {
+        if (done.has(segs[k])) continue;
         done.add(segs[k]);
         const text = segs[k].map((p) => p.text).join('');
         if (!normLabel(text).includes(want)) continue;
@@ -1393,7 +1444,7 @@
   const looksLikeLabelLine = (seg) => /^[^:]{1,40}:(\s|$)/.test(normalize(seg.map((p) => p.text).join('')));
 
   function lineValue(line, want, dropNotes) {
-    const segs = lineSegments(line);
+    const segs = linesOf(line);
     const k = segs.findIndex((seg) => segmentValue(seg, want, dropNotes) !== null);
     if (k < 0) return null;
     const value = segmentValue(segs[k], want, dropNotes);
@@ -1421,16 +1472,14 @@
   function linesStartingWith(want) {
     const out = [];
     if (!want || !document.body) return out;
+    const page = pageText || readPageText();
+    if (!page.all.includes(want)) return out;
     const seen = new Set();
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-    let node;
-    while ((node = walker.nextNode())) {
+    for (const entry of page.texts) {
+      const { node } = entry;
       // The label can only begin a line of this text (preformatted text holds several lines).
-      const begins = node.nodeValue.split('\n').some((part) => {
-        const t = normLabel(part.slice(markerLength(part)));
-        return t && (want.startsWith(t) || t.startsWith(want));
-      });
-      if (!begins) continue;
+      if (!entry.starts) entry.starts = node.nodeValue.split('\n').map((part) => normLabel(part.slice(markerLength(part)))).filter(Boolean);
+      if (!entry.starts.some((t) => want.startsWith(t) || t.startsWith(want))) continue;
       const parent = node.parentElement;
       if (!parent || SKIP_TAGS.has(parent.localName)) continue;
       const line = lineOf(parent);
@@ -1791,21 +1840,33 @@
   }
 
   // Text shown just before a group: the question, for the picker's suggestion.
-  function questionBefore(group) {
+  // texts: the page's texts (shownTexts), when asking for many groups.
+  function questionBefore(group, texts = shownTexts()) {
     const first = group[0];
     if (!first) return '';
     const box = first.closest(GROUP_BOX);
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let lo = 0;                 // how many texts come before the group
+    let hi = texts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (first.compareDocumentPosition(texts[mid]) & Node.DOCUMENT_POSITION_PRECEDING) lo = mid + 1; else hi = mid;
+    }
     let found = '';
-    let node;
-    while ((node = walker.nextNode())) {
-      if (!(first.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_PRECEDING)) break;
-      const parent = node.parentElement;
-      if (!parent || SKIP_TAGS.has(parent.localName) || (box && box.contains(node)) || !node.nodeValue.trim()) continue;
-      if (!isVisible(parent)) continue;
-      found = parent;   // keep the last visible text before the group
+    while (!found && --lo >= 0) {   // from the group backwards: the nearest visible one
+      if (!(box && box.contains(texts[lo])) && isVisible(texts[lo].parentElement)) found = texts[lo].parentElement;
     }
     return found ? tidyLabel(readText(found)).replace(/^["'“”]+|["'“”?]+$/g, '').trim() + (readText(found).includes('?') ? '?' : '') : '';
+  }
+
+  // The page's texts in order, without empty ones and those in scripts, lists of options and the like.
+  function shownTexts() {
+    const out = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node.nodeValue.trim() && node.parentElement && !SKIP_TAGS.has(node.parentElement.localName)) out.push(node);
+    }
+    return out;
   }
 
   // Click like a person: Ext JS listens to mouse-down as well as click.
@@ -1980,10 +2041,23 @@
 
   // ---------------------------------------------------------------- capture
 
+  // How long to wait before looking at the page again: 0.3 s, longer when looking took long (so it
+  // never keeps a slow page busy), and at least 5 s in a tab that isn't shown.
+  let captureCost = 0;   // ms the last look took
+  const captureWait = () => Math.max(300, captureCost > 133 ? Math.max(2000, captureCost * 8) : captureCost * 15, document.hidden ? 5000 : 0);
+
   function scheduleCapture() {
     if (dead || !settings.captureEnabled || captureTimer) return;
-    captureTimer = setTimeout(() => { captureTimer = null; runCapture(); }, 300);
+    captureTimer = setTimeout(() => { captureTimer = null; runCapture(); }, captureWait());
   }
+
+  // Leaving the tab: capture what just changed right away. Coming back: catch up.
+  document.addEventListener('visibilitychange', () => {
+    if (!captureTimer) return;
+    clearTimeout(captureTimer);
+    captureTimer = null;
+    if (document.hidden) runCapture(); else scheduleCapture();
+  });
 
   async function runCapture() {
     if (!settings.captureEnabled) return;
@@ -2026,12 +2100,19 @@
   // Every source on this page as it reads right now: name -> text (null = empty and skipped).
   // Sources not on screen are left out.
   function readSourcesNow() {
+    const start = performance.now();
     tidyPdfText();
     const now = {};
-    for (const { name, src } of pageSources()) {
-      const v = readSourceNow(src);
-      if (v !== undefined) now[name] = v;
+    const sources = pageSources();
+    if (sources.length) {
+      withPageText(() => {
+        for (const { name, src } of sources) {
+          const v = readSourceNow(src);
+          if (v !== undefined) now[name] = v;
+        }
+      });
     }
+    captureCost = performance.now() - start;
     return now;
   }
 
@@ -4453,6 +4534,8 @@
     }
     // Radio groups: the chosen option, under the question (or, without one, the group's options).
     const groups = new Set();
+    let texts = null;       // read once, for the questions of all groups
+    let fieldLabels = null;
     for (const opt of document.querySelectorAll(RADIO)) {
       if (!isVisible(opt) || opt.closest(LIST_PARTS)) continue;
       const group = groupOf(opt);
@@ -4461,10 +4544,13 @@
       groups.add(id);
       const sel = selectedIn(group);
       if (!sel) continue;
-      let question = tidyLabel(questionBefore(group) || '');
+      if (!texts) {
+        texts = shownTexts();
+        fieldLabels = [...document.querySelectorAll('label')].filter((l) => l.htmlFor || l.control).map((l) => ({ l, t: normLabel(tidyLabel(labelText(l))) }));
+      }
+      let question = tidyLabel(questionBefore(group, texts) || '');
       // The text just before the group may be another field's label (no question of its own).
-      if (question && [...document.querySelectorAll('label')].some((l) => (l.htmlFor || l.control) && !group.some((o) => o.labels && [...o.labels].includes(l))
-        && normLabel(tidyLabel(labelText(l))) === normLabel(question))) question = '';
+      if (question && fieldLabels.some(({ l, t }) => t === normLabel(question) && !group.some((o) => o.labels && [...o.labels].includes(l)))) question = '';
       out.push({ label: question || group.map(optionLabel).join(' / '), kind: 'radio', ...(question ? { question } : { group: optionLabel(group[0]) }), value: optionLabel(sel) });
     }
     for (const box of document.querySelectorAll(CHECKBOXES)) {
